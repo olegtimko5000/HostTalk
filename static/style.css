@@ -44,12 +44,18 @@ html, body {
   border-bottom: 1px solid #262b36;
 }
 .header-btns { display: flex; gap: 6px; }
-#create-chat-btn, #join-chat-btn {
+#create-chat-btn, #join-chat-btn, #admin-btn {
   background: #3a6ff7; color: white; border: none;
   width: 28px; height: 28px; border-radius: 8px; font-size: 1rem;
   cursor: pointer;
 }
-#create-chat-btn:hover, #join-chat-btn:hover { background: #5482ff; }
+#create-chat-btn:hover, #join-chat-btn:hover, #admin-btn:hover { background: #5482ff; }
+#admin-btn { background: #262b36; color: #f5b942; font-size: 0.9rem; }
+#admin-btn:hover { background: #323846; }
+#admin-btn.is-admin-active {
+  background: linear-gradient(135deg, #f59e0b, #d97706);
+  color: #111318;
+}
 #collapse-sidebar-btn {
   position: absolute; top: 50%; right: -13px; transform: translateY(-50%);
   z-index: 6;
@@ -63,13 +69,23 @@ html, body {
 
 #tab-list { overflow-y: auto; flex: 1; padding: 8px; }
 .tab {
+  position: relative;
   display: flex; align-items: center; justify-content: space-between;
   padding: 10px 12px; border-radius: 8px; cursor: pointer;
   margin-bottom: 4px; color: #c6cad3;
 }
-.tab:hover { background: #1f232c; }
-.tab.active { background: #262b36; color: #fff; }
+.tab::before {
+  content: "";
+  position: absolute; left: 3px; top: 22%; bottom: 22%; width: 3px;
+  border-radius: 999px; background: #3a6ff7;
+  transform: scaleY(0); opacity: 0;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+.tab:hover { background: #1f232c; transform: translateX(2px); }
+.tab.active { background: #262b36; color: #fff; padding-left: 15px; }
+.tab.active::before { transform: scaleY(1); opacity: 1; }
 .tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-status { font-size: 0.72rem; color: #8a8f9c; margin-left: 6px; flex-shrink: 0; }
 .badge {
   background: #3a6ff7; color: #fff; font-size: 0.72rem;
   border-radius: 999px; padding: 1px 7px; margin-left: 6px;
@@ -79,7 +95,7 @@ html, body {
 #chat-area { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; }
 
 #expand-sidebar-btn {
-  position: absolute; top: 12px; left: 16px; z-index: 5;
+  position: absolute; top: calc(12px + var(--safe-top)); left: calc(16px + var(--safe-left)); z-index: 5;
   background: #171a21; border: 1px solid #262b36; color: #c6cad3;
   width: 34px; height: 34px; border-radius: 8px; font-size: 1.1rem; cursor: pointer;
   box-shadow: 0 2px 8px rgba(0,0,0,0.4);
@@ -88,19 +104,24 @@ html, body {
 
 #empty-state {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 12px; color: #8a8f9c;
+  gap: 12px; color: #8a8f9c; padding: 16px; text-align: center; overflow-y: auto;
 }
-.empty-btns { display: flex; gap: 10px; }
-#empty-create-btn, #empty-join-btn, #join-modal button, #create-modal button, #message-form button {
+.empty-btns {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; max-width: 100%;
+}
+#empty-create-btn, #empty-join-btn, #empty-admin-btn, #join-modal button, #create-modal button, #admin-modal button {
   background: #3a6ff7; color: #fff; border: none; border-radius: 8px;
   padding: 10px 16px; cursor: pointer; font-size: 0.95rem;
 }
+#empty-admin-btn { background: #262b36; color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+#empty-admin-btn:hover { background: #303644; }
 #empty-create-btn:hover, #empty-join-btn:hover { background: #5482ff; }
 
 #chat-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #chat-header {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 14px 20px; border-bottom: 1px solid #262b36; font-weight: 600;
+  padding: 14px 20px; padding-top: calc(14px + var(--safe-top));
+  border-bottom: 1px solid #262b36; font-weight: 600;
   gap: 8px;
 }
 #chat-header-left {
@@ -186,9 +207,18 @@ body.sidebar-collapsed #empty-state {
 #call-videos {
   display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 20px;
 }
+#call-videos:empty,
+#call-videos:not(:has(:not(.audio-only-tile))) {
+  padding: 0;
+}
 .call-remote-video {
   width: 160px; height: 120px; border-radius: 10px; background: #000; object-fit: cover;
   max-width: 40vw; /* never let a video tile alone force horizontal overflow */
+}
+.call-remote-video.audio-only-tile,
+#fullscreen-call-videos .call-remote-video.audio-only-tile {
+  width: 1px; height: 1px; min-width: 0; min-height: 0; flex: 0 0 0;
+  position: absolute; opacity: 0; pointer-events: none; margin: 0; padding: 0; border: 0;
 }
 .call-local-video {
   transform: scaleX(-1); /* mirror, like a selfie camera */
@@ -224,37 +254,20 @@ body.sidebar-collapsed #empty-state {
   border-radius: 10px; padding: 10px 14px; font-size: 0.95rem; outline: none;
 }
 #message-input:focus { border-color: #3a6ff7; }
+#attach-btn,
 #message-form button[type="submit"] {
   flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
-  background: transparent; border: none; padding: 0; outline: none;
+  background: transparent; border: none; padding: 0;
   width: 40px; height: 40px; border-radius: 10px;
+  cursor: pointer;
   overflow: hidden;
-  -webkit-tap-highlight-color: transparent;
 }
-#message-form button[type="submit"]:focus,
-#message-form button[type="submit"]:focus-visible {
-  outline: none;
-  box-shadow: none;
-}
+#attach-btn .btn-icon,
 #message-form button[type="submit"] .btn-icon {
   width: 100%;
   height: 100%;
 }
-
-#attach-btn {
-  background: transparent; border: none; padding: 0; outline: none;
-  width: 40px; height: 40px; border-radius: 10px; cursor: pointer;
-  flex-shrink: 0; display: flex; align-items: center; justify-content: center;
-  overflow: hidden;
-  -webkit-tap-highlight-color: transparent;
-}
-#attach-btn:focus,
-#attach-btn:focus-visible {
-  outline: none;
-  box-shadow: none;
-}
-#attach-btn .btn-icon { width: 100%; height: 100%; }
 
 #upload-progress {
   padding: 0 20px 10px; font-size: 0.8rem; color: #8a8f9c;
@@ -294,8 +307,36 @@ body.sidebar-collapsed #empty-state {
   border-radius: 8px; padding: 8px 10px; font-size: 0.95rem; outline: none;
 }
 .modal input:focus { border-color: #3a6ff7; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
-#join-cancel, #create-cancel { background: transparent; color: #c6cad3; border: 1px solid #262b36; }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+#join-cancel, #create-cancel, #admin-cancel, #admin-authed-close { background: transparent; color: #c6cad3; border: 1px solid #262b36; }
+#admin-modal-logout { background: rgba(255, 107, 107, 0.16); color: #ff7b7b; border: 1px solid rgba(255, 107, 107, 0.35); }
+.admin-link-btn {
+  background: #3a6ff7; color: #fff; border-radius: 8px;
+  padding: 10px 14px; text-decoration: none; font-size: 0.9rem;
+  display: inline-flex; align-items: center;
+}
+.admin-modal-note { color: #8a8f9c; font-size: 0.83rem; margin: 0 0 12px; line-height: 1.4; }
+.admin-modal-err { color: #ff6b6b; font-size: 0.83rem; margin-bottom: 10px; }
+.admin-badge {
+  display: inline-block;
+  background: linear-gradient(120deg, #f59e0b 0%, #fde68a 45%, #d97706 100%);
+  background-size: 200% 100%;
+  animation: adminBadgeSheen 3.2s ease-in-out infinite;
+  color: #111318;
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  vertical-align: middle;
+  margin-left: 4px;
+  box-shadow: 0 1px 6px rgba(245, 158, 11, 0.3);
+}
+.msg.mine .msg-author {
+  text-align: right;
+  padding-right: 4px;
+  padding-left: 0;
+}
 
 .toggle-row {
   display: flex !important; flex-direction: row !important; align-items: center;
@@ -314,19 +355,21 @@ body.sidebar-collapsed #empty-state {
 
 @media (max-width: 640px) {
   #sidebar { width: 112px; }
-  #sidebar-header { padding: 12px 8px; }
+  #sidebar-header { padding: 12px 10px; padding-top: calc(12px + var(--safe-top)); justify-content: center; }
   #sidebar-header span { display: none; }
-  .header-btns { gap: 4px; }
-  #create-chat-btn, #join-chat-btn, #collapse-sidebar-btn { width: 26px; height: 26px; font-size: 0.85rem; }
-  .tab-name { display: none; }
-  .tab { justify-content: center; }
+  .header-btns { gap: 4px; flex-wrap: wrap; justify-content: center; max-width: 100%; }
+  #create-chat-btn, #join-chat-btn, #admin-btn, #collapse-sidebar-btn { width: 26px; height: 26px; font-size: 0.85rem; flex-shrink: 0; }
+  #chat-header { padding: 12px 14px; padding-top: calc(12px + var(--safe-top)); }
+  #chat-admin-pill { flex-shrink: 0; }
+  .tab { padding: 8px 8px; }
+  .tab-name { font-size: 0.85rem; }
 }
 
 /* Very narrow / non-standard phones (foldables, small-screen budget phones) */
 @media (max-width: 340px) {
   #sidebar { width: 88px; }
   .header-btns { flex-wrap: wrap; gap: 4px; justify-content: center; }
-  #create-chat-btn, #join-chat-btn, #collapse-sidebar-btn { width: 24px; height: 24px; font-size: 0.85rem; }
+  #create-chat-btn, #join-chat-btn, #admin-btn, #collapse-sidebar-btn { width: 24px; height: 24px; font-size: 0.85rem; }
   .msg { max-width: 85%; }
   .call-remote-video { width: 110px; height: 82px; }
 }
@@ -341,11 +384,13 @@ body.sidebar-collapsed #empty-state {
   #call-bar { padding: 6px 16px; flex-wrap: wrap; gap: 6px; }
   .call-remote-video { width: 100px; height: 75px; }
   #call-videos { padding: 6px 20px; }
-  /* Sidebar tabs eat vertical space fast in landscape on short screens —
-     keep it icon-only like the narrow-width breakpoint. */
-  #sidebar { width: 72px; }
+  /* Keep sidebar compact in landscape while still showing truncated tab names */
+  #sidebar { width: 96px; }
+  #sidebar-header { justify-content: center; padding-left: 6px; padding-right: 6px; }
   #sidebar-header span { display: none; }
-  .tab-name { display: none; }
+  .header-btns { flex-wrap: wrap; justify-content: center; gap: 4px; }
+  .tab { padding: 6px 8px; }
+  .tab-name { font-size: 0.8rem; }
 }
 
 /* Modals must never exceed the viewport, whatever the screen shape */
@@ -400,5 +445,261 @@ body.sidebar-collapsed #empty-state {
   padding: 10px; overflow: hidden;
 }
 #fullscreen-call-controls button:hover { background: rgba(255,255,255,0.2); }
-#fs-hangup-btn { background: #e5484d; }
-#fs-hangup-btn:hover { background: #ff5c60; }
+#fullscreen-call-controls #fs-hangup-btn { background: #e5484d; }
+#fullscreen-call-controls #fs-hangup-btn:hover { background: #ff5c60; }
+
+
+/* ===== Microphone picker (Discord-style) ===== */
+.mic-group { display: flex; align-items: center; }
+#call-controls .mic-chevron,
+#fullscreen-call-controls .mic-chevron {
+  width: 18px; height: 34px; padding: 0; margin-left: -2px;
+  border-radius: 8px; font-size: 0;
+  background: transparent; color: #c9f0d6; border: none;
+  display: flex; align-items: center; justify-content: center;
+}
+#fullscreen-call-controls .mic-chevron {
+  height: 54px; width: 22px; color: #fff; background: transparent; padding: 0;
+  border-radius: 12px;
+}
+#call-controls .mic-chevron:hover { background: rgba(255,255,255,0.1); }
+#fullscreen-call-controls .mic-chevron:hover { background: rgba(255,255,255,0.15); }
+.mic-chevron svg { pointer-events: none; transition: transform 0.15s; }
+.mic-chevron.open svg { transform: rotate(180deg); }
+
+#mic-menu {
+  position: fixed; z-index: 60;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(60vh, 360px); overflow-y: auto;
+  background: #1b1f28; border: 1px solid #2c3240; border-radius: 12px;
+  padding: 6px; box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+}
+.mic-menu-title {
+  padding: 8px 10px 6px; font-size: 0.72rem; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase; color: #8a8f9c;
+}
+.mic-menu-empty { padding: 10px; font-size: 0.85rem; color: #8a8f9c; }
+#mic-menu .mic-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: transparent; color: #e7e9ee; border: none; text-align: left;
+  padding: 9px 10px; border-radius: 8px; cursor: pointer; font-size: 0.9rem;
+}
+#mic-menu .mic-item:hover { background: #262b36; }
+#mic-menu .mic-item.selected { color: #fff; }
+.mic-item-label { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.25; }
+.mic-item-check {
+  flex-shrink: 0; width: 18px; height: 18px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px solid #4a5163; color: transparent;
+}
+.mic-item.selected .mic-item-check { background: #3a6ff7; border-color: #3a6ff7; color: #fff; }
+
+/* ===== Smooth UI Animations ===== */
+button {
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease,
+    box-shadow 0.2s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+button:active:not(#collapse-sidebar-btn) {
+  transform: scale(0.93);
+}
+#collapse-sidebar-btn:active {
+  transform: translateY(-50%) scale(0.92);
+}
+
+#create-chat-btn:hover, #join-chat-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(58, 111, 247, 0.38);
+}
+#admin-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.28);
+}
+#admin-btn.is-admin-active {
+  animation: adminGlow 2.6s ease-in-out infinite;
+}
+#empty-create-btn:hover, #empty-join-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(58, 111, 247, 0.35);
+}
+#empty-admin-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(245, 158, 11, 0.22);
+}
+#attach-btn:hover, #message-form button[type="submit"]:hover, #call-btn:hover {
+  transform: scale(1.07);
+}
+#expand-sidebar-btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+#sidebar {
+  animation: sidebarFadeIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tab {
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), padding-left 0.18s ease;
+}
+.tab:active {
+  transform: scale(0.98);
+}
+.badge {
+  animation: badgePop 0.26s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+#empty-state {
+  animation: fadeSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#empty-state p {
+  animation: fadeSlideUp 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.empty-btns button {
+  animation: fadeSlideUp 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.empty-btns button:nth-child(2) { animation-delay: 0.04s; }
+.empty-btns button:nth-child(3) { animation-delay: 0.08s; }
+
+#chat-view {
+  animation: fadeIn 0.2s ease both;
+}
+#chat-view.room-switching #messages {
+  animation: fadeSlideUp 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.msg.msg-new {
+  animation: msgSlideIn 0.26s cubic-bezier(0.34, 1.35, 0.64, 1) both;
+  transform-origin: bottom left;
+}
+.msg.mine.msg-new {
+  transform-origin: bottom right;
+}
+.msg.system.msg-new {
+  animation: fadeIn 0.24s ease both;
+}
+.msg-bubble {
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+.msg-bubble:hover {
+  filter: brightness(1.06);
+}
+
+.msg-file-image img,
+.msg-file-video {
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease;
+}
+.msg-file-image:hover img {
+  transform: scale(1.02);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+#message-input,
+.modal input {
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+#message-input:focus,
+.modal input:focus {
+  box-shadow: 0 0 0 3px rgba(58, 111, 247, 0.18);
+}
+
+#upload-progress {
+  animation: uploadPulse 1.4s ease-in-out infinite;
+}
+
+.modal-overlay {
+  backdrop-filter: blur(4px);
+  animation: fadeIn 0.18s ease both;
+}
+.modal {
+  animation: modalCardIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#create-password-row {
+  animation: fadeSlideUp 0.18s ease both;
+}
+
+#call-bar {
+  animation: callBarIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#call-btn.active {
+  animation: callPulse 2s ease-in-out infinite;
+}
+
+.call-remote-video:not(.audio-only-tile) {
+  transition: opacity 0.2s ease, box-shadow 0.2s ease;
+  animation: fadeIn 0.22s ease both;
+}
+
+#fullscreen-call {
+  animation: fullscreenIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+#mic-menu {
+  animation: menuPopIn 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: top center;
+}
+#mic-menu .mic-item {
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.mic-item-check {
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes fadeSlideUp {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes msgSlideIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes badgePop {
+  from { opacity: 0; transform: scale(0.5); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes modalCardIn {
+  from { opacity: 0; transform: translateY(12px) scale(0.95); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes callBarIn {
+  from { opacity: 0; transform: translateY(-10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes fullscreenIn {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes menuPopIn {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes callPulse {
+  0%, 100% { box-shadow: 0 0 0 2px #22c55e; }
+  50% { box-shadow: 0 0 0 5px rgba(34, 197, 94, 0.25); }
+}
+@keyframes uploadPulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+@keyframes sidebarFadeIn {
+  from { opacity: 0; transform: translateX(-8px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes adminBadgeSheen {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+}
+@keyframes adminGlow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.35); }
+  50% { box-shadow: 0 0 12px 2px rgba(245, 158, 11, 0.5); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

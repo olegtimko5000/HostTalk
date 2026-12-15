@@ -4,17 +4,20 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>xeuey talk</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=17">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=23">
 </head>
 <body>
 
-<div id="app">
+<div id="app" data-local-admin="{{ '1' if is_local_admin else '0' }}" data-is-admin="{{ '1' if is_admin else '0' }}" data-admin-user="{{ admin_username }}">
 
   <!-- Left sidebar: list of joined chats + button to join a new one -->
   <aside id="sidebar">
     <div id="sidebar-header">
       <span>xeuey talk</span>
       <div class="header-btns">
+        {% if is_local_admin %}
+        <button id="admin-btn" title="Адмін-акаунт (тільки 127.0.0.1:6767)" class="{{ 'is-admin-active' if is_admin else '' }}">★</button>
+        {% endif %}
         <button id="create-chat-btn" title="Створити новий чат">+</button>
         <button id="join-chat-btn" title="Приєднатись до чату">↪</button>
       </div>
@@ -32,6 +35,9 @@
       <div class="empty-btns">
         <button id="empty-create-btn">Створити чат</button>
         <button id="empty-join-btn">Приєднатись до чату</button>
+        {% if is_local_admin %}
+        <button id="empty-admin-btn" class="admin-entry-btn">{{ 'Адмін-панель' if is_admin else 'Вхід Admin' }}</button>
+        {% endif %}
       </div>
     </div>
 
@@ -39,6 +45,9 @@
       <header id="chat-header">
         <div id="chat-header-left">
           <span id="chat-room-name"></span>
+          {% if is_local_admin %}
+          <span id="chat-admin-pill" class="admin-badge" {% if not is_admin %}style="display:none;"{% endif %}>ADMIN</span>
+          {% endif %}
         </div>
         <div class="header-actions">
           <button id="call-btn" title="Голосовий дзвінок"><img class="btn-icon" src="{{ url_for('static', filename='icons/start_call_v2.png') }}" alt=""></button>
@@ -50,7 +59,10 @@
         <div id="call-participants"></div>
         <div id="call-controls">
           <button id="fullscreen-call-btn" title="На весь екран"><img class="btn-icon" src="{{ url_for('static', filename='icons/fullscreen.png', v=2) }}" alt=""></button>
-          <button id="mute-btn" title="Мікрофон"><img class="btn-icon" id="mute-btn-icon" src="{{ url_for('static', filename='icons/mic_on.png', v=2) }}" alt=""></button>
+          <div class="mic-group">
+            <button id="mute-btn" title="Мікрофон"><img class="btn-icon" id="mute-btn-icon" src="{{ url_for('static', filename='icons/mic_on.png', v=2) }}" alt=""></button>
+            <button id="mic-menu-btn" class="mic-chevron" title="Мікрофон і динаміки" aria-haspopup="true"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          </div>
           <button id="camera-btn" title="Камера"><img class="btn-icon" id="camera-btn-icon" src="{{ url_for('static', filename='icons/camera_off.png', v=2) }}" alt=""></button>
           <button id="switch-camera-btn" title="Перемкнути камеру" class="btn-hidden"><img class="btn-icon" src="{{ url_for('static', filename='icons/switch_camera.png', v=2) }}" alt=""></button>
           <button id="screenshare-btn" title="Демонстрація екрана"><img class="btn-icon" src="{{ url_for('static', filename='icons/screenshare.png', v=2) }}" alt=""></button>
@@ -80,13 +92,19 @@
   </div>
   <div id="fullscreen-call-videos"></div>
   <div id="fullscreen-call-controls">
-    <button id="fs-mute-btn" title="Мікрофон"><img class="btn-icon" id="fs-mute-btn-icon" src="{{ url_for('static', filename='icons/mic_on.png', v=2) }}" alt=""></button>
+    <div class="mic-group">
+      <button id="fs-mute-btn" title="Мікрофон"><img class="btn-icon" id="fs-mute-btn-icon" src="{{ url_for('static', filename='icons/mic_on.png', v=2) }}" alt=""></button>
+      <button id="fs-mic-menu-btn" class="mic-chevron" title="Мікрофон і динаміки" aria-haspopup="true"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
     <button id="fs-camera-btn" title="Камера"><img class="btn-icon" id="fs-camera-btn-icon" src="{{ url_for('static', filename='icons/camera_off.png', v=2) }}" alt=""></button>
     <button id="fs-switch-camera-btn" title="Перемкнути камеру" class="btn-hidden"><img class="btn-icon" src="{{ url_for('static', filename='icons/switch_camera.png', v=2) }}" alt=""></button>
     <button id="fs-screenshare-btn" title="Демонстрація екрана"><img class="btn-icon" src="{{ url_for('static', filename='icons/screenshare.png', v=2) }}" alt=""></button>
     <button id="fs-hangup-btn" title="Завершити дзвінок"><img class="btn-icon" src="{{ url_for('static', filename='icons/end_call.png', v=2) }}" alt=""></button>
   </div>
 </div>
+
+<!-- Microphone picker popover (Discord-style) -->
+<div id="mic-menu" style="display:none;" role="menu"></div>
 
 <!-- Create room modal -->
 <div id="create-modal" class="modal-overlay" style="display:none;">
@@ -136,7 +154,38 @@
   </div>
 </div>
 
-<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
-<script src="{{ url_for('static', filename='app.js') }}?v=17"></script>
+{% if is_local_admin %}
+<!-- Admin modal (rendered ONLY when accessed via https://127.0.0.1:6767) -->
+<div id="admin-modal" class="modal-overlay" style="display:none;">
+  <div class="modal">
+    <h2>Адмін-акаунт</h2>
+    <form id="admin-modal-form" {% if is_admin %}style="display:none;"{% endif %}>
+      <p class="admin-modal-note">Локальний вхід доступний тільки через <code>https://127.0.0.1:6767</code>.</p>
+      <label>Логін
+        <input id="admin-modal-user" type="text" value="{{ admin_username or 'admin' }}" autocomplete="username" required>
+      </label>
+      <label>Одноразовий пароль (з консолі)
+        <input id="admin-modal-pass" type="password" placeholder="Пароль з консолі сервера" autocomplete="current-password" required>
+      </label>
+      <div id="admin-modal-err" class="admin-modal-err" style="display:none;"></div>
+      <div class="modal-actions">
+        <button type="button" id="admin-cancel">Скасувати</button>
+        <button type="submit">Увійти</button>
+      </div>
+    </form>
+    <div id="admin-modal-authed" {% if not is_admin %}style="display:none;"{% endif %}>
+      <p class="admin-modal-note">Ви увійшли як <span class="admin-badge">ADMIN</span>. Ви можете заходити в будь-які кімнати без пароля та керувати сервером.</p>
+      <div class="modal-actions" style="flex-wrap:wrap;">
+        <a href="/admin" class="admin-link-btn">Адмін-панель</a>
+        <button type="button" id="admin-modal-logout">Вийти з Admin</button>
+        <button type="button" id="admin-authed-close">Закрити</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js') }}?v=22"></script>
 </body>
 </html>

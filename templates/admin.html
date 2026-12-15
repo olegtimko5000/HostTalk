@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xeuey talk — Адмін-панель</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=23">
+<style>
+  html, body {
+    overflow: auto;
+    height: auto;
+    min-height: 100%;
+  }
+  .admin-wrap {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 24px 16px 48px;
+  }
+  .admin-login-box {
+    max-width: 380px;
+    width: min(380px, calc(100vw - 24px));
+    margin: 48px auto;
+    background: #171a21;
+    border: 1px solid #262b36;
+    border-radius: 14px;
+    padding: 24px;
+    animation: modalCardIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .admin-login-box h1 {
+    margin: 0 0 6px;
+    font-size: 1.25rem;
+  }
+  .admin-sub {
+    color: #8a8f9c;
+    font-size: 0.85rem;
+    margin: 0 0 18px;
+  }
+  .admin-login-box label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.85rem;
+    color: #c6cad3;
+    margin-bottom: 14px;
+  }
+  .admin-login-box input {
+    background: #0f1115;
+    border: 1px solid #262b36;
+    color: #e7e9ee;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 0.95rem;
+    outline: none;
+  }
+  .admin-login-box input:focus {
+    border-color: #3a6ff7;
+  }
+  .admin-err {
+    color: #ff6b6b;
+    font-size: 0.85rem;
+    margin-bottom: 12px;
+    display: none;
+  }
+  .btn-primary {
+    background: #3a6ff7;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 9px 14px;
+    cursor: pointer;
+    font-size: 0.9rem;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn-primary:hover { background: #5482ff; }
+  .btn-secondary {
+    background: #1f232c;
+    color: #e7e9ee;
+    border: 1px solid #2c3240;
+    border-radius: 8px;
+    padding: 8px 13px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn-secondary:hover { background: #262b36; }
+  .btn-danger {
+    background: rgba(255, 107, 107, 0.14);
+    color: #ff7b7b;
+    border: 1px solid rgba(255, 107, 107, 0.35);
+    border-radius: 8px;
+    padding: 7px 12px;
+    cursor: pointer;
+    font-size: 0.83rem;
+  }
+  .btn-danger:hover { background: rgba(255, 107, 107, 0.25); }
+  .admin-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid #262b36;
+    margin-bottom: 20px;
+  }
+  .admin-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .admin-title-row h1 {
+    margin: 0;
+    font-size: 1.35rem;
+  }
+  .admin-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 20px;
+  }
+  .stat-card {
+    background: #171a21;
+    border: 1px solid #262b36;
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .stat-label {
+    font-size: 0.78rem;
+    color: #8a8f9c;
+    margin-bottom: 6px;
+  }
+  .stat-value {
+    font-size: 1.2rem;
+    font-weight: 700;
+    word-break: break-all;
+  }
+  .panel-section {
+    background: #171a21;
+    border: 1px solid #262b36;
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 18px;
+    animation: fadeSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .panel-section h2 {
+    margin: 0 0 12px;
+    font-size: 1.05rem;
+  }
+  .settings-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+  .settings-grid label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: #0f1115;
+    border: 1px solid #262b36;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 0.88rem;
+    cursor: pointer;
+  }
+  .room-card {
+    background: #0f1115;
+    border: 1px solid #262b36;
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+    transition: border-color 0.18s ease, transform 0.18s ease;
+  }
+  .room-card:hover {
+    border-color: #343c4d;
+  }
+  .room-card:last-child { margin-bottom: 0; }
+  .room-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .room-meta {
+    font-size: 0.82rem;
+    color: #8a8f9c;
+    margin-top: 3px;
+  }
+  .participant-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .participant-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #171a21;
+    border: 1px solid #232833;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 0.86rem;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+  }
+  .participant-row:hover {
+    background: #1c2029;
+    border-color: #2f3646;
+  }
+  .muted { color: #8a8f9c; font-size: 0.85rem; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; }
+  .tag-pill {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: #262b36;
+    color: #c6cad3;
+  }
+  .tag-call { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+  .tag-lock { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+  .log-viewer-pre {
+    background: #0b0d11;
+    border: 1px solid #262b36;
+    border-radius: 8px;
+    padding: 12px;
+    max-height: 55vh;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.8rem;
+    color: #d6dae3;
+  }
+  .modal-wide {
+    width: min(760px, 94vw);
+  }
+</style>
+</head>
+<body>
+
+<div id="admin-login-view" class="admin-login-box" {% if is_admin %}style="display:none;"{% endif %}>
+  <h1>Вхід адміністратора</h1>
+  <p class="admin-sub">Доступ дозволено лише через <code>https://127.0.0.1:6767</code>. Одноразовий пароль виведено в консолі сервера.</p>
+  <form id="admin-login-form">
+    <label>Логін
+      <input id="admin-username" type="text" value="{{ admin_username }}" autocomplete="username" required>
+    </label>
+    <label>Одноразовий пароль
+      <input id="admin-password" type="password" placeholder="Введіть пароль із консолі" autocomplete="current-password" required>
+    </label>
+    <div id="admin-login-err" class="admin-err"></div>
+    <div class="modal-actions">
+      <a href="/" class="btn-secondary">Назад до чату</a>
+      <button type="submit" class="btn-primary">Увійти</button>
+    </div>
+  </form>
+</div>
+
+<div id="admin-dashboard-view" class="admin-wrap" {% if not is_admin %}style="display:none;"{% endif %}>
+  <header class="admin-topbar">
+    <div class="admin-title-row">
+      <h1>HostTalk Admin</h1>
+      <span class="admin-badge">ADMIN</span>
+    </div>
+    <div class="admin-actions">
+      <a href="/" class="btn-primary">Відкрити чат як Admin</a>
+      <button id="admin-refresh-btn" type="button" class="btn-secondary">Оновити</button>
+      <button id="admin-logout-btn" type="button" class="btn-secondary">Вийти</button>
+    </div>
+  </header>
+
+  <section class="stats-grid" id="admin-stats"></section>
+
+  <section class="panel-section">
+    <h2>Налаштування сервера</h2>
+    <div class="settings-grid">
+      <label>
+        <input id="setting-show-all" type="checkbox">
+        <span>Показувати текст повідомлень у консолі (pref0showall)</span>
+      </label>
+      <label>
+        <input id="setting-admin-to-all" type="checkbox">
+        <span>Дозволити всім вимикати сервер (pref0admintoall)</span>
+      </label>
+    </div>
+  </section>
+
+  <section class="panel-section">
+    <h2>Активні кімнати</h2>
+    <div id="admin-rooms-list" class="muted">Завантаження...</div>
+  </section>
+
+  <section class="panel-section">
+    <h2>Підключені клієнти</h2>
+    <div id="admin-clients-list" class="muted">Завантаження...</div>
+  </section>
+
+  <section class="panel-section">
+    <h2>Логи чатів та файли (uzer-files)</h2>
+    <div id="admin-logs-list" class="muted">Завантаження...</div>
+  </section>
+</div>
+
+<div id="log-modal" class="modal-overlay" style="display:none;">
+  <div class="modal modal-wide">
+    <h2 id="log-modal-title">Лог чату</h2>
+    <pre id="log-modal-content" class="log-viewer-pre"></pre>
+    <div class="modal-actions" style="margin-top:12px;">
+      <button type="button" id="log-modal-close" class="btn-secondary">Закрити</button>
+    </div>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='admin.js') }}?v=2"></script>
+</body>
+</html>

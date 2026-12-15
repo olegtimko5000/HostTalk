@@ -15,6 +15,11 @@
 })();
 
 (function () {
+  const appEl = document.getElementById('app');
+  const isLocalAdmin = appEl && appEl.dataset.localAdmin === '1';
+  let isAdmin = !!(appEl && appEl.dataset.isAdmin === '1');
+  const adminUser = (appEl && appEl.dataset.adminUser) || 'admin';
+
   const socket = io();
 
   /** @type {Object<string, {name: string, messages: any[], unread: number}>} */
@@ -73,7 +78,7 @@
 
   function openCreateModal() {
     createRoomInput.value = '';
-    createNameInput.value = localStorage.getItem(STORAGE_KEY) || '';
+    createNameInput.value = localStorage.getItem(STORAGE_KEY) || (isAdmin ? 'Admin' : '');
     createHasPassword.checked = false;
     createPasswordInput.value = '';
     createPasswordRow.style.display = 'none';
@@ -84,8 +89,11 @@
 
   function openJoinModal() {
     joinRoomInput.value = '';
-    joinNameInput.value = localStorage.getItem(STORAGE_KEY) || '';
+    joinNameInput.value = localStorage.getItem(STORAGE_KEY) || (isAdmin ? 'Admin' : '');
     joinPasswordInput.value = '';
+    joinPasswordInput.placeholder = isAdmin
+      ? 'Залиш пустим для входу як Admin без пароля'
+      : 'Залиш пустим, якщо без пароля';
     joinModal.style.display = 'flex';
     joinRoomInput.focus();
   }
@@ -115,7 +123,7 @@
     if (hasPassword && !password) { alert('Введи пароль або вимкни повзунок.'); return; }
 
     localStorage.setItem(STORAGE_KEY, name);
-    chats[room] = { name, messages: [], unread: 0, password: hasPassword ? password : '' };
+    chats[room] = { name, messages: [], unread: 0, password: hasPassword ? password : '', joined: true };
     socket.emit('create_room', { room, name, has_password: hasPassword, password });
     closeCreateModal();
   });
@@ -129,16 +137,129 @@
 
     localStorage.setItem(STORAGE_KEY, name);
 
-    if (chats[room]) {
+    if (chats[room] && chats[room].joined) {
+      if (name !== chats[room].name) {
+        alert(`Ти вже в чаті "${room}" під ім'ям "${chats[room].name}".`);
+      }
       switchTab(room);
       closeJoinModal();
       return;
     }
 
-    chats[room] = { name, messages: [], unread: 0, password };
-    socket.emit('join_room', { room, name, password });
+    chats[room] = { name, messages: [], unread: 0, password, joined: true };
+    socket.emit('join_room', { room, name, password, admin_bypass: isAdmin && !password });
     closeJoinModal();
   });
+
+  // ============================================================
+  // Local-only Admin modal (only present on https://127.0.0.1:6767)
+  // ============================================================
+  const adminBtn = document.getElementById('admin-btn');
+  const emptyAdminBtn = document.getElementById('empty-admin-btn');
+  const chatAdminPill = document.getElementById('chat-admin-pill');
+  const adminModal = document.getElementById('admin-modal');
+  const adminModalForm = document.getElementById('admin-modal-form');
+  const adminModalAuthed = document.getElementById('admin-modal-authed');
+  const adminModalUser = document.getElementById('admin-modal-user');
+  const adminModalPass = document.getElementById('admin-modal-pass');
+  const adminModalErr = document.getElementById('admin-modal-err');
+
+  function syncAdminUI() {
+    if (!isLocalAdmin) return;
+    if (adminBtn) adminBtn.classList.toggle('is-admin-active', isAdmin);
+    if (emptyAdminBtn) emptyAdminBtn.textContent = isAdmin ? 'Адмін-панель' : 'Вхід Admin';
+    if (chatAdminPill) chatAdminPill.style.display = isAdmin ? 'inline-block' : 'none';
+    if (adminModalForm) adminModalForm.style.display = isAdmin ? 'none' : 'block';
+    if (adminModalAuthed) adminModalAuthed.style.display = isAdmin ? 'block' : 'none';
+  }
+
+  function openAdminModal() {
+    if (!adminModal) return;
+    syncAdminUI();
+    if (adminModalErr) adminModalErr.style.display = 'none';
+    if (adminModalUser && !adminModalUser.value) adminModalUser.value = adminUser;
+    if (adminModalPass) adminModalPass.value = '';
+    adminModal.style.display = 'flex';
+    if (!isAdmin && adminModalPass) adminModalPass.focus();
+  }
+  function closeAdminModal() {
+    if (adminModal) adminModal.style.display = 'none';
+  }
+
+  if (isLocalAdmin && adminModal) {
+    if (adminBtn) adminBtn.addEventListener('click', openAdminModal);
+    if (emptyAdminBtn) {
+      emptyAdminBtn.addEventListener('click', () => {
+        if (isAdmin) {
+          window.location.href = '/admin';
+        } else {
+          openAdminModal();
+        }
+      });
+    }
+    const adminCancelBtn = document.getElementById('admin-cancel');
+    const adminAuthedCloseBtn = document.getElementById('admin-authed-close');
+    const adminLogoutBtn = document.getElementById('admin-modal-logout');
+    if (adminCancelBtn) adminCancelBtn.addEventListener('click', closeAdminModal);
+    if (adminAuthedCloseBtn) adminAuthedCloseBtn.addEventListener('click', closeAdminModal);
+    adminModal.addEventListener('click', (e) => { if (e.target === adminModal) closeAdminModal(); });
+
+    if (adminModalForm) {
+      adminModalForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        adminModalErr.style.display = 'none';
+        try {
+          const res = await fetch('/api/admin/login', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              username: adminModalUser.value.trim(),
+              password: adminModalPass.value,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            adminModalErr.textContent = data.error || 'Невірний логін або пароль.';
+            adminModalErr.style.display = 'block';
+            return;
+          }
+          isAdmin = true;
+          localStorage.setItem(STORAGE_KEY, 'Admin');
+          syncAdminUI();
+          closeAdminModal();
+          // Reconnect Socket.IO so the server reads the new authenticated session cookie
+          socket.disconnect();
+          socket.connect();
+        } catch (err) {
+          adminModalErr.textContent = 'Помилка з\'єднання.';
+          adminModalErr.style.display = 'block';
+        }
+      });
+    }
+
+    if (adminLogoutBtn) {
+      adminLogoutBtn.addEventListener('click', async () => {
+        try {
+          await fetch('/api/admin/logout', { method: 'POST', credentials: 'same-origin' });
+        } catch (_) {}
+        isAdmin = false;
+        Object.keys(chats).forEach((r) => {
+          if (!chats[r].joined) delete chats[r];
+        });
+        if (activeRoom && !chats[activeRoom]) {
+          activeRoom = Object.keys(chats)[0] || null;
+        }
+        renderTabs();
+        if (activeRoom) switchTab(activeRoom);
+        syncAdminUI();
+        closeAdminModal();
+        socket.disconnect();
+        socket.connect();
+      });
+    }
+    syncAdminUI();
+  }
 
   socket.on('create_error', (data) => {
     if (data.room) delete chats[data.room];
@@ -162,11 +283,14 @@
     }
 
     roomNames.forEach((room) => {
+      const chat = chats[room];
       const tab = document.createElement('div');
       tab.className = 'tab' + (room === activeRoom ? ' active' : '');
+      const statusIcon = (!chat.joined && isAdmin) ? '<span class="tab-status" title="Спостереження (не в чаті)">👁</span>' : '';
       tab.innerHTML = `
         <span class="tab-name">${escapeHtml(room)}</span>
-        ${chats[room].unread > 0 ? `<span class="badge">${chats[room].unread}</span>` : ''}
+        ${statusIcon}
+        ${chat.unread > 0 ? `<span class="badge">${chat.unread}</span>` : ''}
       `;
       tab.addEventListener('click', () => switchTab(room));
       tabList.appendChild(tab);
@@ -179,18 +303,35 @@
     chats[room].unread = 0;
     emptyState.style.display = 'none';
     chatView.style.display = 'flex';
-    chatRoomName.textContent = `${room}  ·  ${chats[room].name}`;
+    const isJoined = !!chats[room].joined;
+    chatRoomName.textContent = isJoined
+      ? `${room}  ·  ${chats[room].name}`
+      : `${room}  ·  перегляд (Admin)`;
+    leaveBtn.style.display = isJoined ? 'inline-block' : 'none';
+    if (!isJoined && isAdmin) {
+      socket.emit('admin_peek_room', { room });
+    }
     renderTabs();
     renderMessages();
     updateCallUI();
+    chatView.classList.remove('room-switching');
+    void chatView.offsetWidth;
+    chatView.classList.add('room-switching');
     messageInput.focus();
   }
 
   leaveBtn.addEventListener('click', () => {
     if (!activeRoom) return;
     const room = activeRoom;
+    if (!chats[room] || !chats[room].joined) return;
     if (callState.room === room) hangUp();
     socket.emit('leave_room', { room });
+    if (isAdmin) {
+      chats[room].joined = false;
+      chats[room].name = 'Admin';
+      switchTab(room);
+      return;
+    }
     delete chats[room];
     const remaining = Object.keys(chats);
     activeRoom = remaining.length ? remaining[0] : null;
@@ -212,6 +353,16 @@
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
+  function appendMessage(m, myName) {
+    const el = renderMessage(m, myName);
+    el.classList.add('msg-new');
+    messagesEl.appendChild(el);
+    while (messagesEl.children.length > 50) {
+      messagesEl.removeChild(messagesEl.firstElementChild);
+    }
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
   function renderMessage(m, myName) {
     const el = document.createElement('div');
     if (m.system) {
@@ -221,7 +372,13 @@
     }
     const mine = m.name === myName;
     el.className = 'msg' + (mine ? ' mine' : '');
-    const author = mine ? '' : `<div class="msg-author">${escapeHtml(m.name)}</div>`;
+    const badge = m.is_admin ? '<span class="admin-badge">ADMIN</span>' : '';
+    let author = '';
+    if (!mine) {
+      author = `<div class="msg-author">${escapeHtml(m.name)}${badge}</div>`;
+    } else if (m.is_admin) {
+      author = `<div class="msg-author">${escapeHtml(m.name)}${badge}</div>`;
+    }
     const bubble = m.file ? renderFileBubbleHtml(m.file) : `<div class="msg-bubble">${escapeHtml(m.msg)}</div>`;
     el.innerHTML = author + bubble;
     return el;
@@ -263,7 +420,8 @@
     e.preventDefault();
     const text = messageInput.value.trim();
     if (!text || !activeRoom) return;
-    socket.emit('message', { room: activeRoom, msg: text });
+    const chat = chats[activeRoom];
+    socket.emit('message', { room: activeRoom, msg: text, name: (chat && chat.name) || 'Admin' });
     messageInput.value = '';
   });
 
@@ -272,10 +430,18 @@
     fileInput.click();
   });
 
+  const MAX_FILE_SIZE = Math.floor(1.35 * 1024 * 1024 * 1024);
+  let activeUploads = 0;
+
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files[0];
     fileInput.value = '';
     if (!file || !activeRoom) return;
+
+    if (file.size > MAX_FILE_SIZE) {
+      alert('Файл занадто великий (макс. 1.35 ГБ).');
+      return;
+    }
 
     const room = activeRoom;
     const name = chats[room].name;
@@ -284,35 +450,51 @@
     formData.append('file', file);
     formData.append('room', room);
     formData.append('name', name);
+    formData.append('sid', socket.id || '');
 
+    activeUploads += 1;
     uploadProgress.style.display = 'block';
     uploadProgress.textContent = `Завантаження: ${file.name}...`;
 
     try {
       const res = await fetch('/upload', { method: 'POST', body: formData });
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_) {}
+
       if (!res.ok) {
-        alert(data.error || 'Не вдалось завантажити файл.');
+        if (res.status === 413) {
+          alert(data.error || 'Файл занадто великий (макс. 1.35 ГБ).');
+        } else {
+          alert(data.error || 'Не вдалось завантажити файл.');
+        }
         return;
       }
+      if (!chats[room]) return;
       socket.emit('file_message', {
-        room, url: data.url, filename: data.filename, kind: data.kind, size: data.size,
+        room, url: data.url, filename: data.filename, kind: data.kind, size: data.size, name,
       });
     } catch (err) {
       alert('Помилка завантаження файлу.');
     } finally {
-      uploadProgress.style.display = 'none';
+      activeUploads = Math.max(0, activeUploads - 1);
+      if (activeUploads === 0) {
+        uploadProgress.style.display = 'none';
+      }
     }
   });
 
   // ============================================================
   // Socket events: chat / rooms
   // ============================================================
+  let pendingCallRejoinRoom = null;
+
   socket.on('history', (data) => {
     const chat = chats[data.room];
     if (!chat) return;
     chat.messages = data.messages || [];
-    if (activeRoom === null) {
+    if (activeRoom === null && chat.joined) {
       switchTab(data.room);
     } else {
       renderTabs();
@@ -321,8 +503,66 @@
   });
 
   socket.on('joined', (data) => {
+    if (chats[data.room]) {
+      chats[data.room].joined = true;
+      if (data.name) chats[data.room].name = data.name;
+    }
     if (activeRoom === null) switchTab(data.room);
+    if (activeRoom === data.room) {
+      chatRoomName.textContent = `${data.room}  ·  ${chats[data.room].name}`;
+      leaveBtn.style.display = 'inline-block';
+    }
     renderTabs();
+    if (pendingCallRejoinRoom === data.room && callState.room === data.room) {
+      pendingCallRejoinRoom = null;
+      socket.emit('call_join', { room: data.room });
+    }
+  });
+
+  socket.on('admin_rooms_list', (data) => {
+    if (!isAdmin) return;
+    const incoming = (data && Array.isArray(data.rooms)) ? data.rooms : [];
+    const incomingSet = new Set(incoming.map((r) => r.room));
+
+    // Remove unjoined rooms that no longer exist
+    Object.keys(chats).forEach((room) => {
+      if (!chats[room].joined && !incomingSet.has(room)) {
+        delete chats[room];
+        if (activeRoom === room) activeRoom = null;
+      }
+    });
+
+    // Ensure every active room is listed for the admin
+    incoming.forEach((r) => {
+      if (!chats[r.room]) {
+        chats[r.room] = {
+          name: 'Admin',
+          messages: [],
+          unread: 0,
+          password: '',
+          joined: false,
+          has_password: !!r.has_password,
+        };
+      } else {
+        chats[r.room].has_password = !!r.has_password;
+      }
+    });
+
+    // If URL asked for ?admin_join=<room>, open it silently right away
+    const params = new URLSearchParams(window.location.search);
+    const adminJoinRoom = (params.get('admin_join') || '').trim();
+    if (adminJoinRoom && chats[adminJoinRoom]) {
+      params.delete('admin_join');
+      const cleanQuery = params.toString();
+      history.replaceState(null, '', window.location.pathname + (cleanQuery ? '?' + cleanQuery : ''));
+      switchTab(adminJoinRoom);
+      return;
+    }
+
+    renderTabs();
+    if (activeRoom && chats[activeRoom]) {
+      renderMessages();
+    }
   });
 
   socket.on('message', (data) => {
@@ -332,7 +572,7 @@
     if (chat.messages.length > 50) chat.messages.shift();
 
     if (activeRoom === data.room) {
-      renderMessages();
+      appendMessage(data, chat.name);
     } else {
       chat.unread += 1;
       renderTabs();
@@ -340,6 +580,10 @@
   });
 
   socket.on('join_error', (data) => {
+    if (data.room && callState.room === data.room) {
+      pendingCallRejoinRoom = null;
+      hangUp();
+    }
     if (data.room) delete chats[data.room];
     alert(data.error || 'Не вдалось приєднатись до чату.');
     if (activeRoom === data.room) activeRoom = Object.keys(chats)[0] || null;
@@ -347,10 +591,48 @@
     if (activeRoom) switchTab(activeRoom);
   });
 
+  function removeRoomLocally(room, notice) {
+    if (!room) return;
+    if (callState.room === room) {
+      pendingCallRejoinRoom = null;
+      hangUp();
+    }
+    delete chats[room];
+    if (activeRoom === room) {
+      const remaining = Object.keys(chats);
+      activeRoom = remaining.length ? remaining[0] : null;
+    }
+    renderTabs();
+    if (activeRoom) switchTab(activeRoom);
+    if (notice) alert(notice);
+  }
+
+  socket.on('kicked', (data) => {
+    removeRoomLocally(data && data.room, (data && data.reason) || 'Вас виключено з чату.');
+  });
+
+  socket.on('room_closed', (data) => {
+    removeRoomLocally(data && data.room, (data && data.reason) || 'Чат закрито адміністратором.');
+  });
+
+  socket.on('admin_error', (data) => {
+    alert((data && data.error) || 'Недостатньо прав.');
+  });
+
   socket.on('connect', () => {
     // Re-join any rooms we had open, in case of reconnect (with cached password, if any)
+    if (callState.room) {
+      pendingCallRejoinRoom = callState.room;
+      resetCallPeers();
+    }
     Object.keys(chats).forEach((room) => {
-      socket.emit('join_room', { room, name: chats[room].name, password: chats[room].password || '' });
+      if (!chats[room].joined) return;
+      socket.emit('join_room', {
+        room,
+        name: chats[room].name,
+        password: chats[room].password || '',
+        admin_bypass: isAdmin && !chats[room].password,
+      });
     });
   });
 
@@ -446,7 +728,7 @@
   fsMuteBtn.addEventListener('click', () => { muteBtn.click(); syncCallButtons(); });
   fsCameraBtn.addEventListener('click', () => { cameraBtn.click(); });
   fsSwitchCameraBtn.addEventListener('click', () => { switchCameraBtn.click(); });
-  fsScreenshareBtn.addEventListener('click', () => { screenshareBtn.click(); setTimeout(syncCallButtons, 400); });
+  fsScreenshareBtn.addEventListener('click', () => { screenshareBtn.click(); });
   fsHangupBtn.addEventListener('click', () => { hangUp(); });
 
   const ICE_SERVERS = [
@@ -461,10 +743,106 @@
     room: null,
     localStream: null,
     peers: new Map(),
+    peerMeta: new Map(),
     names: new Map(),
     muted: false,
     cameraOn: false,
   };
+
+  function isPolitePeer(peerSid) {
+    return (socket.id || '') < peerSid;
+  }
+
+  function hasActiveRemoteVideo(peerSid) {
+    const pc = callState.peers.get(peerSid);
+    if (!pc) return false;
+    return pc.getTransceivers().some((t) => {
+      const tr = t.receiver && t.receiver.track;
+      if (!tr || tr.kind !== 'video' || tr.readyState === 'ended') return false;
+      const dir = t.currentDirection || t.direction;
+      return dir === 'sendonly' || dir === 'sendrecv';
+    });
+  }
+
+  function updateRemoteVideoVisibility(peerSid) {
+    const mediaEl = document.getElementById('call-media-' + peerSid);
+    if (!mediaEl) return;
+    mediaEl.classList.toggle('audio-only-tile', !hasActiveRemoteVideo(peerSid));
+  }
+
+  async function flushPendingCandidates(peerSid) {
+    const pc = callState.peers.get(peerSid);
+    const meta = callState.peerMeta.get(peerSid);
+    if (!pc || !meta || !pc.remoteDescription || !meta.pendingCandidates.length) return;
+    const queue = meta.pendingCandidates.splice(0);
+    for (const candidate of queue) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (e) {}
+    }
+  }
+
+  async function renegotiatePeer(peerSid) {
+    const pc = callState.peers.get(peerSid);
+    const meta = callState.peerMeta.get(peerSid);
+    if (!pc || !meta || pc.signalingState === 'closed') return;
+    if (pc.signalingState !== 'stable' || meta.makingOffer) {
+      meta.needsRenegotiate = true;
+      return;
+    }
+    meta.makingOffer = true;
+    meta.needsRenegotiate = false;
+    try {
+      const offer = await pc.createOffer();
+      if (pc.signalingState !== 'stable') {
+        meta.needsRenegotiate = true;
+        return;
+      }
+      await pc.setLocalDescription(offer);
+      socket.emit('call_signal', {
+        room: callState.room, to: peerSid, type: 'offer', sdp: pc.localDescription,
+      });
+    } catch (e) {
+      // Ignore if peer closed mid-negotiation
+    } finally {
+      meta.makingOffer = false;
+    }
+  }
+
+  async function renegotiateAllPeers() {
+    for (const peerSid of [...callState.peers.keys()]) {
+      await renegotiatePeer(peerSid);
+    }
+  }
+
+  async function setOutgoingVideoTrack(newTrack) {
+    for (const [peerSid, pc] of callState.peers) {
+      const activeSender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+      if (activeSender) {
+        await activeSender.replaceTrack(newTrack);
+        continue;
+      }
+      const reusable = pc.getTransceivers().find(
+        (t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'video' && !t.sender.track
+      );
+      if (reusable) {
+        await reusable.sender.replaceTrack(newTrack);
+        reusable.direction = 'sendrecv';
+      } else {
+        pc.addTrack(newTrack, callState.localStream);
+      }
+      await renegotiatePeer(peerSid);
+    }
+  }
+
+  async function removeOutgoingVideoTrack() {
+    for (const [peerSid, pc] of callState.peers) {
+      const senders = pc.getSenders().filter((s) => s.track && s.track.kind === 'video');
+      if (!senders.length) continue;
+      senders.forEach((s) => pc.removeTrack(s));
+      await renegotiatePeer(peerSid);
+    }
+  }
 
   function updateCallUI() {
     const inCallHere = callState.room === activeRoom && callState.room !== null;
@@ -488,13 +866,24 @@
     if (!callState.localStream) return;
     callState.muted = !callState.muted;
     callState.localStream.getAudioTracks().forEach((t) => (t.enabled = !callState.muted));
-    muteBtnIcon.src = callState.muted ? MIC_OFF_ICON : MIC_ON_ICON;
+    const icon = callState.muted ? MIC_OFF_ICON : MIC_ON_ICON;
+    muteBtnIcon.src = icon;
+    fsMuteBtnIcon.src = icon;
   });
 
   cameraBtn.addEventListener('click', async () => {
     if (!callState.localStream) return;
     if (!callState.cameraOn) {
-      if (isScreenSharing) await stopScreenShare();
+      const wasScreenSharing = isScreenSharing;
+      if (wasScreenSharing) {
+        callState.localStream.getVideoTracks().forEach((t) => {
+          callState.localStream.removeTrack(t);
+          t.stop();
+        });
+        isScreenSharing = false;
+        screenshareBtn.classList.remove('active');
+        fsScreenshareBtn.classList.remove('active');
+      }
       try {
         const camStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: cameraFacingMode },
@@ -502,34 +891,26 @@
         const videoTrack = camStream.getVideoTracks()[0];
         callState.localStream.addTrack(videoTrack);
         showLocalVideoPreview();
-
-        // Renegotiate with every connected peer so they actually receive the new video track
-        for (const [peerSid, pc] of callState.peers) {
-          pc.addTrack(videoTrack, callState.localStream);
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          socket.emit('call_signal', { room: callState.room, to: peerSid, type: 'offer', sdp: offer });
-        }
+        await setOutgoingVideoTrack(videoTrack);
 
         callState.cameraOn = true;
         cameraBtnIcon.src = CAMERA_ON_ICON;
         fsCameraBtnIcon.src = CAMERA_ON_ICON;
         setSwitchCameraVisible(true);
       } catch (err) {
+        if (wasScreenSharing) {
+          hideLocalVideoPreview();
+          await removeOutgoingVideoTrack();
+        }
         alert('Не вдалось увімкнути камеру.');
       }
     } else {
-      callState.localStream.getVideoTracks().forEach((t) => t.stop());
-      callState.localStream.getVideoTracks().forEach((t) => callState.localStream.removeTrack(t));
+      callState.localStream.getVideoTracks().forEach((t) => {
+        callState.localStream.removeTrack(t);
+        t.stop();
+      });
       hideLocalVideoPreview();
-
-      // Tell peers we no longer send video (remove the sender + renegotiate)
-      for (const [peerSid, pc] of callState.peers) {
-        pc.getSenders().filter((s) => s.track && s.track.kind === 'video').forEach((s) => pc.removeTrack(s));
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        socket.emit('call_signal', { room: callState.room, to: peerSid, type: 'offer', sdp: offer });
-      }
+      await removeOutgoingVideoTrack();
 
       callState.cameraOn = false;
       cameraBtnIcon.src = CAMERA_OFF_ICON;
@@ -560,11 +941,10 @@
       callState.localStream.addTrack(newTrack);
       showLocalVideoPreview();
 
-      // Swap the track on every peer connection — no renegotiation needed for a same-kind swap
-      callState.peers.forEach((pc) => {
+      for (const pc of callState.peers.values()) {
         const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-        if (sender) sender.replaceTrack(newTrack);
-      });
+        if (sender) await sender.replaceTrack(newTrack);
+      }
     } catch (err) {
       alert('Не вдалось перемкнути камеру: ' + (err && err.message ? err.message : err));
       // Camera hardware doesn't support the other facing mode (or is busy) —
@@ -576,12 +956,17 @@
         const fallbackTrack = fallbackStream.getVideoTracks()[0];
         callState.localStream.addTrack(fallbackTrack);
         showLocalVideoPreview();
-        callState.peers.forEach((pc) => {
+        for (const pc of callState.peers.values()) {
           const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-          if (sender) sender.replaceTrack(fallbackTrack);
-        });
+          if (sender) await sender.replaceTrack(fallbackTrack);
+        }
       } catch (err2) {
         hideLocalVideoPreview();
+        callState.cameraOn = false;
+        cameraBtnIcon.src = CAMERA_OFF_ICON;
+        fsCameraBtnIcon.src = CAMERA_OFF_ICON;
+        setSwitchCameraVisible(false);
+        await removeOutgoingVideoTrack();
       }
     }
   });
@@ -619,24 +1004,13 @@
     }
 
     const screenTrack = screenStream.getVideoTracks()[0];
-    callState.localStream.addTrack(screenTrack);
-    showLocalVideoPreview();
-
-    for (const [peerSid, pc] of callState.peers) {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-      if (sender) {
-        sender.replaceTrack(screenTrack);
-      } else {
-        pc.addTrack(screenTrack, callState.localStream);
-      }
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit('call_signal', { room: callState.room, to: peerSid, type: 'offer', sdp: offer });
-    }
-
     isScreenSharing = true;
     screenshareBtn.classList.add('active');
     fsScreenshareBtn.classList.add('active');
+    callState.localStream.addTrack(screenTrack);
+    showLocalVideoPreview();
+    await setOutgoingVideoTrack(screenTrack);
+    syncCallButtons();
 
     // The browser's own "Stop sharing" bar can end this outside our UI —
     // catch that and clean up the same way as clicking our button would.
@@ -651,17 +1025,11 @@
       t.stop();
     });
     hideLocalVideoPreview();
-
-    for (const [peerSid, pc] of callState.peers) {
-      pc.getSenders().filter((s) => s.track && s.track.kind === 'video').forEach((s) => pc.removeTrack(s));
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit('call_signal', { room: callState.room, to: peerSid, type: 'offer', sdp: offer });
-    }
-
     isScreenSharing = false;
     screenshareBtn.classList.remove('active');
     fsScreenshareBtn.classList.remove('active');
+    await removeOutgoingVideoTrack();
+    syncCallButtons();
   }
 
   screenshareBtn.addEventListener('click', () => {
@@ -691,9 +1059,272 @@
     if (el) el.remove();
   }
 
+  // ---- Microphone picker (Discord-style) ---------------------------------
+  const MIC_KEY = 'hosttalk_mic_device';
+  const micMenu = document.getElementById('mic-menu');
+  const micMenuBtn = document.getElementById('mic-menu-btn');
+  const fsMicMenuBtn = document.getElementById('fs-mic-menu-btn');
+  let micMenuAnchor = null;
+
+  function currentMicTrack() {
+    return callState.localStream ? callState.localStream.getAudioTracks()[0] : null;
+  }
+
+  async function listMicrophones() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    let mics = devices.filter((d) => d.kind === 'audioinput' && d.deviceId !== 'communications');
+    // Chrome додає віртуальний пункт "Default" — якщо є справжній дублікат, ховаємо його
+    const def = mics.find((d) => d.deviceId === 'default');
+    if (def && mics.some((d) => d !== def && d.groupId && d.groupId === def.groupId)) {
+      mics = mics.filter((d) => d !== def);
+    }
+    return mics;
+  }
+
+  function cleanMicLabel(label, index) {
+    if (!label) return `Мікрофон ${index + 1}`;
+    return label.replace(/^(default|за замовчуванням)\s*[-–—]\s*/i, '');
+  }
+
+  // ---- Speaker (output) selection -----------------------------------------
+  // setSinkId є лише в Chrome/Edge (і Android Chrome); у Safari/Firefox секцію ховаємо.
+  const SPEAKER_KEY = 'hosttalk_speaker_device';
+  const canPickSpeaker = typeof HTMLMediaElement !== 'undefined'
+    && typeof HTMLMediaElement.prototype.setSinkId === 'function';
+  let currentSinkId = localStorage.getItem(SPEAKER_KEY) || '';
+
+  function applySink(el) {
+    if (!canPickSpeaker || !currentSinkId || !el.setSinkId) return;
+    el.setSinkId(currentSinkId).catch(() => {});
+  }
+
+  function applySinkToAll() {
+    document.querySelectorAll('video.call-remote-video').forEach((el) => {
+      if (el.id !== 'call-local-video') applySink(el);
+    });
+  }
+
+  async function switchSpeaker(deviceId) {
+    if (!canPickSpeaker) return;
+    const els = Array.from(document.querySelectorAll('video.call-remote-video'))
+      .filter((el) => el.id !== 'call-local-video');
+    try {
+      await Promise.all(els.map((el) => el.setSinkId(deviceId)));
+    } catch (err) {
+      alert('Не вдалось перемкнути динаміки: ' + (err && err.message ? err.message : err));
+      return;
+    }
+    currentSinkId = deviceId;
+    localStorage.setItem(SPEAKER_KEY, deviceId);
+  }
+
+  async function listSpeakers() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    let outs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId !== 'communications');
+    // Лишаємо віртуальний "Default" (він слідує за системним), а його справжній дублікат ховаємо
+    const def = outs.find((d) => d.deviceId === 'default');
+    if (def) outs = outs.filter((d) => d === def || !d.groupId || d.groupId !== def.groupId);
+    return outs;
+  }
+
+  function addMenuTitle(text) {
+    const t = document.createElement('div');
+    t.className = 'mic-menu-title';
+    t.textContent = text;
+    micMenu.appendChild(t);
+  }
+
+  function addMenuEmpty(text) {
+    const e = document.createElement('div');
+    e.className = 'mic-menu-empty';
+    e.textContent = text;
+    micMenu.appendChild(e);
+  }
+
+  function addMenuItem(label, isSelected, onClick) {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'mic-item' + (isSelected ? ' selected' : '');
+    item.setAttribute('role', 'menuitemradio');
+    item.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+    item.innerHTML = `
+      <span class="mic-item-label">${escapeHtml(label)}</span>
+      <span class="mic-item-check"><svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+    `;
+    item.addEventListener('click', onClick);
+    micMenu.appendChild(item);
+  }
+
+  async function renderMicMenu() {
+    let mics = [];
+    try { mics = await listMicrophones(); } catch (e) {}
+
+    const track = currentMicTrack();
+    const settings = track && track.getSettings ? track.getSettings() : {};
+    const selectedMic = mics.find((d) => d.deviceId === settings.deviceId)
+      || mics.find((d) => settings.groupId && d.groupId === settings.groupId);
+
+    micMenu.innerHTML = '';
+    addMenuTitle('Мікрофон');
+    if (!mics.length) {
+      addMenuEmpty('Мікрофони не знайдено.');
+    } else {
+      mics.forEach((d, i) => {
+        addMenuItem(cleanMicLabel(d.label, i), d === selectedMic, async () => {
+          closeMicMenu();
+          await switchMicrophone(d.deviceId);
+        });
+      });
+    }
+
+    if (canPickSpeaker) {
+      let outs = [];
+      try { outs = await listSpeakers(); } catch (e) {}
+      const selectedOut = outs.find((d) => d.deviceId === currentSinkId)
+        || (!currentSinkId || currentSinkId === 'default'
+              ? (outs.find((d) => d.deviceId === 'default') || outs[0])
+              : null);
+
+      addMenuTitle('Динаміки');
+      if (!outs.length) {
+        addMenuEmpty('Динаміки не знайдено.');
+      } else {
+        outs.forEach((d, i) => {
+          const label = d.label ? cleanMicLabel(d.label, i) : `Динаміки ${i + 1}`;
+          addMenuItem(label, d === selectedOut, async () => {
+            closeMicMenu();
+            await switchSpeaker(d.deviceId);
+          });
+        });
+      }
+    }
+  }
+
+  function positionMicMenu() {
+    if (!micMenuAnchor) return;
+    const r = micMenuAnchor.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const w = micMenu.offsetWidth;
+    const h = micMenu.offsetHeight;
+    let left = r.left + r.width / 2 - w / 2;
+    left = Math.max(12, Math.min(left, vw - w - 12));
+    // Відкриваємо вгору, якщо знизу не вистачає місця (напр. у повноекранному дзвінку)
+    const spaceBelow = vh - r.bottom;
+    const top = spaceBelow >= h + 12 ? r.bottom + 8 : Math.max(12, r.top - h - 8);
+    micMenu.style.left = left + 'px';
+    micMenu.style.top = top + 'px';
+  }
+
+  async function openMicMenu(anchor) {
+    if (!callState.localStream) return;
+    micMenuAnchor = anchor;
+    anchor.classList.add('open');
+    micMenu.style.visibility = 'hidden';
+    micMenu.style.display = 'block';
+    await renderMicMenu();
+    positionMicMenu();
+    micMenu.style.visibility = 'visible';
+  }
+
+  function closeMicMenu() {
+    micMenu.style.display = 'none';
+    micMenuBtn.classList.remove('open');
+    fsMicMenuBtn.classList.remove('open');
+    micMenuAnchor = null;
+  }
+
+  function toggleMicMenu(anchor) {
+    if (micMenuAnchor === anchor) closeMicMenu(); else { closeMicMenu(); openMicMenu(anchor); }
+  }
+
+  micMenuBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleMicMenu(micMenuBtn); });
+  fsMicMenuBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleMicMenu(fsMicMenuBtn); });
+  micMenu.addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', closeMicMenu);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMicMenu(); });
+  window.addEventListener('resize', positionMicMenu);
+
+  // Підключили/відключили навушники чи мікрофон — оновлюємо список наживо
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      if (micMenuAnchor) renderMicMenu().then(positionMicMenu);
+    });
+  }
+
+  // Якщо поточний мікрофон раптово зник (висмикнули з USB) — перемикаємось на інший
+  function watchMicTrack() {
+    const track = currentMicTrack();
+    if (!track) return;
+    track.addEventListener('ended', () => {
+      if (callState.localStream && currentMicTrack() === track) switchMicrophone(null);
+    });
+  }
+
+  async function switchMicrophone(deviceId) {
+    if (!callState.localStream) return;
+    const oldTrack = currentMicTrack();
+    const oldDeviceId = oldTrack && oldTrack.getSettings ? oldTrack.getSettings().deviceId : null;
+    if (deviceId && oldDeviceId === deviceId) return; // уже він
+
+    const audioConstraint = deviceId ? { deviceId: { exact: deviceId } } : true;
+    let newTrack;
+    let stoppedOldEarly = false;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      newTrack = stream.getAudioTracks()[0];
+    } catch (err) {
+      // На деяких мобільних/Bluetooth пристроях старий мікрофон блокує відкриття нового
+      if (oldTrack && (err.name === 'NotReadableError' || err.name === 'AbortError')) {
+        callState.localStream.removeTrack(oldTrack);
+        oldTrack.stop();
+        stoppedOldEarly = true;
+        try {
+          const retryStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+          newTrack = retryStream.getAudioTracks()[0];
+        } catch (err2) {
+          if (oldDeviceId) {
+            try {
+              const fb = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { ideal: oldDeviceId } } });
+              newTrack = fb.getAudioTracks()[0];
+            } catch (_) {}
+          }
+          if (!newTrack) {
+            alert('Не вдалось перемкнути мікрофон: ' + (err2 && err2.message ? err2.message : err2));
+            return;
+          }
+        }
+      } else {
+        alert('Не вдалось перемкнути мікрофон: ' + (err && err.message ? err.message : err));
+        return; // старий мікрофон лишається працювати
+      }
+    }
+
+    newTrack.enabled = !callState.muted; // зберігаємо стан "вимкнено"
+    if (oldTrack && !stoppedOldEarly) {
+      callState.localStream.removeTrack(oldTrack);
+      oldTrack.stop();
+    }
+    callState.localStream.addTrack(newTrack);
+
+    // Підміняємо звук у всіх з'єднаннях без повторних переговорів
+    for (const pc of callState.peers.values()) {
+      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+      if (sender) { try { await sender.replaceTrack(newTrack); } catch (e) {} }
+    }
+
+    if (deviceId) localStorage.setItem(MIC_KEY, deviceId);
+    watchMicTrack();
+  }
+
   async function startCall(room) {
     try {
-      callState.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const savedMic = localStorage.getItem(MIC_KEY);
+      callState.localStream = await navigator.mediaDevices.getUserMedia({
+        // `ideal` — якщо збережений мікрофон відключений, браузер сам візьме інший
+        audio: savedMic ? { deviceId: { ideal: savedMic } } : true,
+      });
+      watchMicTrack();
     } catch (err) {
       alert('Не вдалось отримати доступ до мікрофона.');
       return;
@@ -702,6 +1333,7 @@
     callState.muted = false;
     callState.cameraOn = false;
     muteBtnIcon.src = MIC_ON_ICON;
+    fsMuteBtnIcon.src = MIC_ON_ICON;
     cameraBtnIcon.src = CAMERA_OFF_ICON;
     fsCameraBtnIcon.src = CAMERA_OFF_ICON;
     updateCallUI();
@@ -709,13 +1341,24 @@
     socket.emit('call_join', { room });
   }
 
-  function hangUp() {
-    if (!callState.room) return;
-    exitFullscreenCall(); // move video elements back before clearing, and close the overlay
-    socket.emit('call_leave', { room: callState.room });
+  function resetCallPeers() {
     callState.peers.forEach((pc) => pc.close());
     callState.peers.clear();
+    callState.peerMeta.clear();
     callState.names.clear();
+    document.querySelectorAll('video.call-remote-video').forEach((el) => {
+      if (el.id !== 'call-local-video') el.remove();
+    });
+    renderCallParticipants();
+  }
+
+  function hangUp() {
+    if (!callState.room) return;
+    pendingCallRejoinRoom = null;
+    exitFullscreenCall(); // move video elements back before clearing, and close the overlay
+    closeMicMenu();
+    socket.emit('call_leave', { room: callState.room });
+    resetCallPeers();
     if (callState.localStream) {
       callState.localStream.getTracks().forEach((t) => t.stop());
       callState.localStream = null;
@@ -737,12 +1380,22 @@
     callParticipantsEl.textContent = `У дзвінку (${names.length}): ` + names.join(', ');
   }
 
-  function createPeerConnection(peerSid, room) {
+  function createPeerConnection(peerSid, room, addLocalTracks = true) {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const meta = {
+      makingOffer: false,
+      ignoreOffer: false,
+      needsRenegotiate: false,
+      pendingCandidates: [],
+      stream: new MediaStream(),
+    };
+    callState.peerMeta.set(peerSid, meta);
 
-    callState.localStream.getTracks().forEach((track) => {
-      pc.addTrack(track, callState.localStream);
-    });
+    if (addLocalTracks && callState.localStream) {
+      callState.localStream.getTracks().forEach((track) => {
+        pc.addTrack(track, callState.localStream);
+      });
+    }
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -753,6 +1406,11 @@
     };
 
     pc.ontrack = (event) => {
+      const stream = (event.streams && event.streams[0]) || meta.stream;
+      if (!stream.getTracks().includes(event.track)) {
+        stream.addTrack(event.track);
+      }
+
       let mediaEl = document.getElementById('call-media-' + peerSid);
       const targetContainer = getActiveVideosContainer();
       if (!mediaEl) {
@@ -763,13 +1421,21 @@
         mediaEl.id = 'call-media-' + peerSid;
         mediaEl.autoplay = true;
         mediaEl.playsInline = true;
-        mediaEl.className = 'call-remote-video';
+        mediaEl.className = 'call-remote-video audio-only-tile';
+        applySink(mediaEl);
         targetContainer.appendChild(mediaEl);
       } else if (mediaEl.parentElement !== targetContainer) {
         targetContainer.appendChild(mediaEl);
       }
-      if (mediaEl.srcObject !== event.streams[0]) {
-        mediaEl.srcObject = event.streams[0];
+      if (mediaEl.srcObject !== stream) {
+        mediaEl.srcObject = stream;
+      }
+
+      if (event.track.kind === 'video') {
+        mediaEl.classList.remove('audio-only-tile');
+        event.track.addEventListener('ended', () => updateRemoteVideoVisibility(peerSid));
+        event.track.addEventListener('mute', () => updateRemoteVideoVisibility(peerSid));
+        event.track.addEventListener('unmute', () => updateRemoteVideoVisibility(peerSid));
       }
     };
 
@@ -783,6 +1449,7 @@
       pc.close();
       callState.peers.delete(peerSid);
     }
+    callState.peerMeta.delete(peerSid);
     callState.names.delete(peerSid);
     const mediaEl = document.getElementById('call-media-' + peerSid);
     if (mediaEl) mediaEl.remove();
@@ -792,10 +1459,8 @@
     if (data.room !== callState.room) return;
     for (const p of data.participants) {
       callState.names.set(p.sid, p.name);
-      const pc = createPeerConnection(p.sid, data.room);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit('call_signal', { room: data.room, to: p.sid, type: 'offer', sdp: offer });
+      createPeerConnection(p.sid, data.room, true);
+      await renegotiatePeer(p.sid);
     }
     renderCallParticipants();
   });
@@ -819,19 +1484,70 @@
     if (data.type === 'offer') {
       callState.names.set(peerSid, data.fromName || callState.names.get(peerSid) || '?');
       let pc = callState.peers.get(peerSid);
-      if (!pc) pc = createPeerConnection(peerSid, data.room);
+      const isNewPeer = !pc;
+      if (!pc) pc = createPeerConnection(peerSid, data.room, false);
+      const meta = callState.peerMeta.get(peerSid);
+
+      const offerCollision = meta.makingOffer || pc.signalingState !== 'stable';
+      const polite = isPolitePeer(peerSid);
+      meta.ignoreOffer = !polite && offerCollision;
+      if (meta.ignoreOffer) return;
+
+      if (offerCollision && polite) {
+        meta.needsRenegotiate = true;
+      }
+
       await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      await flushPendingCandidates(peerSid);
+
+      let needFollowupOffer = false;
+      if (isNewPeer && callState.localStream) {
+        const transceivers = pc.getTransceivers();
+        for (const track of callState.localStream.getTracks()) {
+          const matching = transceivers.find(
+            (t) => t.receiver && t.receiver.track && t.receiver.track.kind === track.kind && !t.sender.track
+          );
+          if (matching) {
+            await matching.sender.replaceTrack(track);
+            if (matching.direction === 'recvonly') matching.direction = 'sendrecv';
+          } else {
+            pc.addTrack(track, callState.localStream);
+            needFollowupOffer = true;
+          }
+        }
+      }
+
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      socket.emit('call_signal', { room: data.room, to: peerSid, type: 'answer', sdp: answer });
+      socket.emit('call_signal', { room: data.room, to: peerSid, type: 'answer', sdp: pc.localDescription });
+      updateRemoteVideoVisibility(peerSid);
       renderCallParticipants();
+
+      if (needFollowupOffer || (meta.needsRenegotiate && pc.signalingState === 'stable')) {
+        await renegotiatePeer(peerSid);
+      }
     } else if (data.type === 'answer') {
       const pc = callState.peers.get(peerSid);
-      if (pc) await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      const meta = callState.peerMeta.get(peerSid);
+      if (pc) {
+        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        await flushPendingCandidates(peerSid);
+        updateRemoteVideoVisibility(peerSid);
+        if (meta && meta.needsRenegotiate && pc.signalingState === 'stable') {
+          await renegotiatePeer(peerSid);
+        }
+      }
     } else if (data.type === 'ice-candidate') {
       const pc = callState.peers.get(peerSid);
+      const meta = callState.peerMeta.get(peerSid);
       if (pc && data.candidate) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch (e) {}
+        if (!pc.remoteDescription) {
+          if (meta) meta.pendingCandidates.push(data.candidate);
+        } else {
+          try { await pc.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch (e) {
+            if (meta && !meta.ignoreOffer) {}
+          }
+        }
       }
     }
   });

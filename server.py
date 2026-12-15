@@ -1,4 +1,4 @@
-from flask import Flask,render_template,request,jsonify,send_from_directory
+from flask import Flask,render_template,request,jsonify,send_from_directory,session,abort
 from flask_socketio import SocketIO,emit,join_room,leave_room
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -12,6 +12,8 @@ import sys
 import shutil
 import time
 import uuid
+import secrets
+import hmac
 
 CERT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cert.pem")
 KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "key.pem")
@@ -187,7 +189,12 @@ if(platform.system()=="Windows"):
     def trayIC():
         if platform.system() != "Windows":
             return
-        img=Image.open(os.path.join(exe(),'icon.ico'))
+        icon_path=os.path.join(exe(),'icon.ico')
+        if os.path.exists(icon_path):
+            img=Image.open(icon_path)
+        else:
+            log_warning(f"│ Missing tray icon at {icon_path}, using fallback icon")
+            img=Image.new("RGB",(64,64),"#3a6ff7")
         menu=(
             dihtem("show console",traySH),
             dihtem("quit",trayQU)
@@ -200,7 +207,7 @@ else:
 
 ss='Error'
 se='Error'
-pref0admintoall=True
+pref0admintoall=False
 pref0showall=True
 startcommandline=False #remember ur ahh to turn ts to false in production
 
@@ -208,15 +215,19 @@ if startcommandline:
     temp0in0com=input("Press Enter to start server or enter -s to enter command mode... ")
     if temp0in0com.strip()=="":
         pass
-    elif temp0in0com=="-s":
+    elif temp0in0com.strip()=="-s":
         print('Commands activated.')
         print('Enter "settings" to change settings')
         temp0in0call=input()
         if(temp0in0call.lower().strip()=="settings"):
             print("SETTINGS :\n 1 => Admin permission to any user(bool)\n 2 => Show sensitive information in the server console(bool)")
-            temp0in0set=input()
-            if(temp0in0set.lower().strip()=="1"):
-                input("")
+            temp0in0set=input().lower().strip()
+            if temp0in0set=="1":
+                val=input("Enable admin permission to any user? (y/n): ").lower().strip()
+                pref0admintoall = val in ("y","yes","1","true")
+            elif temp0in0set=="2":
+                val=input("Show sensitive info in console? (y/n): ").lower().strip()
+                pref0showall = val in ("y","yes","1","true")
         else:
             print('Unknown command. Starting server')
             pass
@@ -246,6 +257,39 @@ def cityboii():
 
 app=Flask(__name__,template_folder=os.path.join(APPROOT,"templates"),static_folder=os.path.join(APPROOT,"static"))
 app.config["AUTH"]="local"
+app.secret_key = secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=True,
+    SESSION_COOKIE_NAME="hosttalk_session",
+)
+
+# ---------------------------------------------------------------------------
+# Local-only Admin account (auto-generated one-time password per startup,
+# strictly restricted to direct https://127.0.0.1:6767 requests)
+# ---------------------------------------------------------------------------
+ADMIN_USERNAME = os.getenv("HOSTTALK_ADMIN_USER", "admin")
+ADMIN_PASSWORD = secrets.token_urlsafe(12)
+ADMIN_PASSWORD_HASH = generate_password_hash(ADMIN_PASSWORD)
+ADMIN_BOOT_NONCE = secrets.token_hex(16)
+SERVER_START_TS = time.time()
+SERVER_SCHEME = "https"
+
+RESERVED_ADMIN_NAMES = {"admin", "адмін", "administrator", "адміністратор"}
+_PROXY_HEADERS = (
+    "X-Forwarded-For",
+    "X-Real-IP",
+    "Forwarded",
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Forwarded-Port",
+    "Via",
+)
+_ADMIN_LOGIN_FAILURES = []
+_ADMIN_LOGIN_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # File uploads: root/uzer-files/<username>/
@@ -280,9 +324,167 @@ MAX_HISTORY = 50
 
 rooms_data = {}      # room_name -> list of message dicts (history, capped)
 sid_rooms = {}        # sid -> { room_name: display_name }  (rooms this connection is in)
-rooms_meta = {}        # room_name -> {"has_password": bool, "password_hash": str|None, "created_by": str}
+rooms_meta = {}        # room_name -> {"has_password": bool, "password_hash": str|None, "created_by": str, "file_token": str}
 call_participants = {}  # room_name -> {sid: name}  (who is currently in the voice/video call)
 sid_ips = {}            # sid -> real client ip (resolved once, on connect)
+sid_is_admin = {}       # sid -> bool (true only for authenticated https://127.0.0.1:6767 admin)
+sid_is_local = {}       # sid -> bool (true only for direct https://127.0.0.1:6767 handshake)
+sid_admin_sid = {}      # sid -> admin session token id (for instant revocation on logout)
+sid_watching_rooms = {} # sid -> set of room names admin is silently viewing
+uploaded_files = {}     # (safe_username, unique_name) -> {"room": str, "filename": str, "kind": str, "size": int}
+_room_log_lock = threading.Lock()
+
+
+def is_local_admin_request():
+    """Allow admin access ONLY via direct https://127.0.0.1:6767 without tunnels/proxies."""
+    remote = (request.remote_addr or "").strip()
+    if remote not in ("127.0.0.1", "::ffff:127.0.0.1"):
+        return False
+    if any(h in request.headers for h in _PROXY_HEADERS):
+        return False
+    host = (request.headers.get("Host") or "").strip().lower()
+    if host != "127.0.0.1:6767":
+        return False
+    if not request.is_secure:
+        return False
+    origin = (request.headers.get("Origin") or "").strip().lower()
+    if origin and origin != "https://127.0.0.1:6767":
+        return False
+    return True
+
+
+def is_admin_authenticated():
+    """Verify both direct https://127.0.0.1:6767 origin and active admin session."""
+    if not is_local_admin_request():
+        return False
+    if session.get("is_admin") is not True:
+        return False
+    nonce = str(session.get("admin_nonce", ""))
+    return bool(nonce) and hmac.compare_digest(nonce, ADMIN_BOOT_NONCE)
+
+
+def _safe_uzer_path(rel_dir, filename=None):
+    """Resolve a directory or file inside UZER_FILES_ROOT without allowing traversal."""
+    root_real = os.path.realpath(UZER_FILES_ROOT)
+    clean_dir = (rel_dir or "").strip().replace("\\", "/")
+    if not clean_dir or "/" in clean_dir or clean_dir in (".", ".."):
+        return None
+    dir_real = os.path.realpath(os.path.join(root_real, clean_dir))
+    if not (dir_real == root_real or dir_real.startswith(root_real + os.sep)):
+        return None
+    if filename is None:
+        return dir_real
+    clean_file = (filename or "").strip().replace("\\", "/")
+    if not clean_file or "/" in clean_file or clean_file in (".", ".."):
+        return None
+    file_real = os.path.realpath(os.path.join(dir_real, clean_file))
+    if not file_real.startswith(dir_real + os.sep):
+        return None
+    return file_real
+
+
+def _trigger_shutdown():
+    """Stop SocketIO/WSGI server cleanly after HTTP response flushes."""
+    def _do_stop():
+        time.sleep(0.35)
+        try:
+            s.stop()
+        except Exception:
+            pass
+        os._exit(0)
+    threading.Thread(target=_do_stop, daemon=True).start()
+
+
+def admin_rooms_snapshot():
+    """Return summary of all active rooms for authenticated local admins."""
+    out = []
+    for room, meta in rooms_meta.items():
+        p_count = sum(1 for u_rooms in sid_rooms.values() if room in u_rooms)
+        out.append({
+            "room": room,
+            "has_password": bool(meta.get("has_password")),
+            "created_by": meta.get("created_by", ""),
+            "participants_count": p_count,
+            "call_count": len(call_participants.get(room, {})),
+        })
+    return out
+
+
+def broadcast_admin_rooms():
+    """Push updated room list to all currently connected authenticated admins."""
+    payload = {"rooms": admin_rooms_snapshot()}
+    for asid, is_adm in list(sid_is_admin.items()):
+        if is_adm:
+            s.emit("admin_rooms_list", payload, to=asid, namespace="/")
+
+
+def forward_to_admin_watchers(room, event_name, payload):
+    """Send live room events to admins who have not actively joined the room yet."""
+    for asid, is_adm in list(sid_is_admin.items()):
+        if is_adm and room not in sid_rooms.get(asid, {}):
+            s.emit(event_name, payload, to=asid, namespace="/")
+
+
+def _promote_admin_to_room(sid, room, preferred_name=None):
+    """Formally enter a room and announce to participants when admin writes or joins call."""
+    name = (preferred_name or "").strip() or "Admin"
+    if len(name) > 30:
+        name = name[:30]
+    if any(other_rooms.get(room) == name for other_sid, other_rooms in sid_rooms.items() if other_sid != sid):
+        name = "Admin"
+        if any(other_rooms.get(room) == name for other_sid, other_rooms in sid_rooms.items() if other_sid != sid):
+            name = f"Admin_{sid[:4]}"
+
+    join_room(room)
+    sid_rooms.setdefault(sid, {})[room] = name
+    sid_watching_rooms.get(sid, set()).discard(room)
+
+    join_label = f"[Admin] {name}"
+    system_msg = {"system": True, "name": None, "msg": f"{join_label} приєднався до чату", "ts": time.time()}
+    push_room_message(room, system_msg)
+    emit("message", dict(system_msg, room=room), room=room, include_self=False)
+    forward_to_admin_watchers(room, "message", dict(system_msg, room=room))
+    emit("joined", {"room": room, "name": name, "is_admin": True})
+
+    write_room_log(room, sid, f"{join_label} приєднався до чату")
+    log_activity(f"│ {join_label} {ip_tag(ip_for(sid), _RED)} joined room '{hl(room, _RED)}'")
+    broadcast_admin_rooms()
+    return name
+
+
+def safe_room_dir(room):
+    """Sanitize a chat room name for use as a directory inside uzer-files."""
+    cleaned = "".join(c for c in (room or "") if c.isalnum() or c in ("-", "_", ".", " "))
+    cleaned = cleaned.strip(" .")
+    if not cleaned or cleaned.upper() in {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }:
+        return "room"
+    return cleaned
+
+
+def write_room_log(room, sid, entry):
+    """Append a timestamped + IP-tagged log line to uzer-files/<room>/chat.txt."""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    ip = ip_for(sid)
+    safe_entry = str(entry).replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+    room_dir = os.path.join(UZER_FILES_ROOT, safe_room_dir(room))
+    log_path = os.path.join(room_dir, "chat.txt")
+    line = f"[{stamp}] [IP: {ip}] {safe_entry}\n"
+    try:
+        with _room_log_lock:
+            os.makedirs(room_dir, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception as e:
+        log_error(f"│ Failed to write chat log for '{hl(room, _ORANGE)}': {e}")
+
+
+def _str_field(data, key):
+    val = data.get(key)
+    return val.strip() if isinstance(val, str) else ""
 
 
 def get_client_ip():
@@ -322,25 +524,43 @@ def display_name_for(sid):
 
 @app.route('/',methods=["GET"])
 def w():
-    return render_template('index.html')
+    local_admin = is_local_admin_request()
+    return render_template(
+        'index.html',
+        is_local_admin=local_admin,
+        is_admin=is_admin_authenticated() if local_admin else False,
+        admin_username=ADMIN_USERNAME if local_admin else "",
+    )
 
 
 @s.on("connect")
 def on_connect():
-    sid_rooms[request.sid] = {}
+    sid = request.sid
+    sid_rooms[sid] = {}
     ip = get_client_ip()
-    sid_ips[request.sid] = ip
-    log_server(f"│ User connected ({request.sid}) {ip_tag(ip, _GREEN)}")
+    sid_ips[sid] = ip
+    local_ok = is_local_admin_request()
+    admin_ok = is_admin_authenticated() if local_ok else False
+    sid_is_local[sid] = local_ok
+    sid_is_admin[sid] = admin_ok
+    if admin_ok:
+        sid_admin_sid[sid] = session.get("admin_sid")
+        sid_watching_rooms[sid] = set()
+        emit("admin_rooms_list", {"rooms": admin_rooms_snapshot()})
+        log_server(f"│ Admin connected ({sid}) {ip_tag(ip, _GREEN)}")
+    else:
+        log_server(f"│ User connected ({sid}) {ip_tag(ip, _GREEN)}")
 
 
 @s.on("create_room")
 def on_create_room(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
-    name = (data.get("name") or "").strip()
-    password = (data.get("password") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
+    name = _str_field(data, "name")
+    password = _str_field(data, "password")
     has_password = bool(data.get("has_password")) and bool(password)
     sid = request.sid
+    is_admin = bool(sid_is_admin.get(sid))
 
     if not room or not name:
         emit("create_error", {"error": "Назва чату та ваше ім'я обов'язкові.", "room": room})
@@ -349,6 +569,10 @@ def on_create_room(data):
     if len(room) > 40 or len(name) > 30:
         emit("create_error", {"error": "Назва чату або ім'я закороткі/задовгі.", "room": room})
         log_warning(f"│ Rejected create_room: room/name too long ('{hl(room, _YELLOW)}')")
+        return
+    if name.lower() in RESERVED_ADMIN_NAMES and not is_admin:
+        emit("create_error", {"error": f"Ім'я '{name}' зарезервоване для адміністратора.", "room": room})
+        log_warning(f"│ Rejected create_room: non-admin tried reserved name '{name}' {ip_tag(ip_for(sid), _YELLOW)}")
         return
     if room in rooms_meta:
         emit("create_error", {"error": "Чат з такою назвою вже існує. Скористайтесь 'Приєднатись'.", "room": room})
@@ -359,6 +583,7 @@ def on_create_room(data):
         "has_password": has_password,
         "password_hash": generate_password_hash(password) if has_password else None,
         "created_by": name,
+        "file_token": uuid.uuid4().hex,
     }
 
     stamp = time.strftime("%H:%M:%S")
@@ -366,25 +591,32 @@ def on_create_room(data):
         log_activity(f"│ [{stamp}] {name} {ip_tag(ip_for(sid), _RED)} created chat '{hl(room, _RED)}' (password: {hl(password, _RED)})")
     else:
         log_activity(f"│ [{stamp}] {name} {ip_tag(ip_for(sid), _RED)} created chat '{hl(room, _RED)}' (no password)")
+    write_room_log(room, sid, f"{name} створив чат '{room}'")
 
     _enter_room(sid, room, name)
 
 
 @s.on("join_room")
 def on_join_room(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
-    name = (data.get("name") or "").strip()
-    password = (data.get("password") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
+    name = _str_field(data, "name")
+    password = _str_field(data, "password")
+    admin_bypass = bool(data.get("admin_bypass"))
     sid = request.sid
+    is_admin = bool(sid_is_admin.get(sid))
 
     if not room or not name:
-        emit("join_error", {"error": "Room name and your name are both required.", "room": room})
+        emit("join_error", {"error": "Назва чату та ваше ім'я обов'язкові.", "room": room})
         log_warning("│ Rejected join_room: missing room name or username")
         return
     if len(room) > 40 or len(name) > 30:
-        emit("join_error", {"error": "Room or name is too long.", "room": room})
+        emit("join_error", {"error": "Назва чату або ім'я задовгі.", "room": room})
         log_warning(f"│ Rejected join_room: room/name too long ('{hl(room, _YELLOW)}')")
+        return
+    if name.lower() in RESERVED_ADMIN_NAMES and not is_admin:
+        emit("join_error", {"error": f"Ім'я '{name}' зарезервоване для адміністратора.", "room": room})
+        log_warning(f"│ Rejected join_room: non-admin tried reserved name '{name}' {ip_tag(ip_for(sid), _YELLOW)}")
         return
 
     meta = rooms_meta.get(room)
@@ -393,14 +625,22 @@ def on_join_room(data):
         log_warning(f"│ {name} tried to join non-existent chat '{hl(room, _YELLOW)}'")
         return
     if meta["has_password"] and not check_password_hash(meta["password_hash"], password):
-        emit("join_error", {"error": "Невірний пароль.", "room": room})
-        log_warning(f"│ {name} entered wrong password for chat '{hl(room, _YELLOW)}' (tried: {hl(password, _YELLOW)})")
-        return
+        if is_admin and (admin_bypass or not password):
+            log_activity(f"│ Admin {name} {ip_tag(ip_for(sid), _RED)} bypassed password for chat '{hl(room, _RED)}'")
+        else:
+            emit("join_error", {"error": "Невірний пароль.", "room": room})
+            log_warning(f"│ {name} entered wrong password for chat '{hl(room, _YELLOW)}' (tried: {hl(password, _YELLOW)})")
+            return
 
     user_rooms = sid_rooms.setdefault(sid, {})
     if room in user_rooms:
-        emit("join_error", {"error": "You're already in that chat.", "room": room})
+        emit("join_error", {"error": "Ви вже в цьому чаті.", "room": room})
         log_warning(f"│ {name} tried to re-join chat '{hl(room, _YELLOW)}' they're already in")
+        return
+
+    if any(other_rooms.get(room) == name for other_sid, other_rooms in sid_rooms.items() if other_sid != sid):
+        emit("join_error", {"error": "Користувач з таким ім'ям вже є в цьому чаті.", "room": room})
+        log_warning(f"│ Rejected join_room: duplicate username '{name}' in '{hl(room, _YELLOW)}'")
         return
 
     _enter_room(sid, room, name)
@@ -410,52 +650,87 @@ def _enter_room(sid, room, name):
     """Shared logic: actually place a connection into a room's socket.io group."""
     join_room(room)
     sid_rooms.setdefault(sid, {})[room] = name
+    sid_watching_rooms.get(sid, set()).discard(room)
+    is_admin = bool(sid_is_admin.get(sid))
 
     # Send existing history to the person who just joined (only to them)
     emit("history", {"room": room, "messages": get_room_messages(room)})
 
-    system_msg = {"system": True, "name": None, "msg": f"{name} joined the chat", "ts": time.time()}
+    join_label = f"[Admin] {name}" if is_admin else name
+    system_msg = {"system": True, "name": None, "msg": f"{join_label} приєднався до чату", "ts": time.time()}
     push_room_message(room, system_msg)
     emit("message", dict(system_msg, room=room), room=room, include_self=False)
-    emit("joined", {"room": room, "name": name})
+    forward_to_admin_watchers(room, "message", dict(system_msg, room=room))
+    emit("joined", {"room": room, "name": name, "is_admin": is_admin})
 
-    log_activity(f"│ {name} {ip_tag(ip_for(sid), _RED)} joined room '{hl(room, _RED)}'")
+    write_room_log(room, sid, f"{join_label} приєднався до чату")
+    log_activity(f"│ {join_label} {ip_tag(ip_for(sid), _RED)} joined room '{hl(room, _RED)}'")
+    broadcast_admin_rooms()
+
+
+@s.on("admin_peek_room")
+def on_admin_peek_room(data):
+    """Let an authenticated local admin view a room's history & live messages silently."""
+    data = data if isinstance(data, dict) else {}
+    sid = request.sid
+    if not sid_is_admin.get(sid):
+        emit("admin_error", {"error": "Недостатньо прав."})
+        return
+    room = _str_field(data, "room")
+    if not room or room not in rooms_meta:
+        emit("room_closed", {"room": room, "reason": "Такого чату не існує."})
+        return
+    sid_watching_rooms.setdefault(sid, set()).add(room)
+    emit("history", {"room": room, "messages": get_room_messages(room)})
 
 
 @s.on("leave_room")
 def on_leave_room(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
     sid = request.sid
     user_rooms = sid_rooms.get(sid, {})
     name = user_rooms.pop(room, None)
     if not name:
+        sid_watching_rooms.get(sid, set()).discard(room)
         return
 
     leave_room(room)
     _leave_call(sid, room, notify=True)
-    system_msg = {"system": True, "name": None, "msg": f"{name} left the chat", "ts": time.time()}
+    system_msg = {"system": True, "name": None, "msg": f"{name} вийшов з чату", "ts": time.time()}
     push_room_message(room, system_msg)
     emit("message", dict(system_msg, room=room), room=room)
+    forward_to_admin_watchers(room, "message", dict(system_msg, room=room))
+    write_room_log(room, sid, f"{name} вийшов з чату")
     log_activity(f"│ {name} {ip_tag(ip_for(sid), _RED)} left room '{hl(room, _RED)}'")
+    broadcast_admin_rooms()
 
 
 @s.on("message")
 def on_message(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
-    text = (data.get("msg") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
+    text = _str_field(data, "msg")
     sid = request.sid
 
-    name = sid_rooms.get(sid, {}).get(room)
-    if not name or not text:
+    if not room or not text:
         return
+
+    name = sid_rooms.get(sid, {}).get(room)
+    if not name:
+        if sid_is_admin.get(sid) and room in rooms_meta:
+            name = _promote_admin_to_room(sid, room, _str_field(data, "name") or "Admin")
+        else:
+            return
     if len(text) > 2000:
         text = text[:2000]
 
-    m = {"system": False, "name": name, "msg": text, "ts": time.time()}
+    m = {"system": False, "name": name, "is_admin": bool(sid_is_admin.get(sid)), "msg": text, "ts": time.time()}
     push_room_message(room, m)
-    emit("message", dict(m, room=room), room=room)
+    payload = dict(m, room=room)
+    emit("message", payload, room=room)
+    forward_to_admin_watchers(room, "message", payload)
+    write_room_log(room, sid, f"{name}: {text}")
 
     if pref0showall:
         stamp = time.strftime("%H:%M:%S")
@@ -466,33 +741,63 @@ def on_message(data):
 
 @s.on("file_message")
 def on_file_message(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
     sid = request.sid
 
-    name = sid_rooms.get(sid, {}).get(room)
-    url = data.get("url")
-    filename = data.get("filename")
-    if not name or not url or not filename:
+    url = _str_field(data, "url")
+    if not room or not url:
         return
 
+    name = sid_rooms.get(sid, {}).get(room)
+    if not name:
+        if sid_is_admin.get(sid) and room in rooms_meta:
+            name = _promote_admin_to_room(sid, room, _str_field(data, "name") or "Admin")
+        else:
+            return
+
+    # Only allow files actually uploaded to this room (blocks arbitrary/javascript: URLs)
+    path_only = url.split("?", 1)[0]
+    prefix = "/uzer-files/"
+    if not path_only.startswith(prefix):
+        log_warning(f"│ Rejected file_message with invalid URL from '{name}' in '{hl(room, _YELLOW)}'")
+        return
+    rel = path_only[len(prefix):]
+    if "/" not in rel:
+        return
+    file_user, unique_name = rel.split("/", 1)
+    file_meta = uploaded_files.get((file_user, unique_name))
+    room_meta = rooms_meta.get(room)
+    if not file_meta or not room_meta or file_meta["room"] != room:
+        log_warning(f"│ Rejected file_message for unverified file from '{name}' in '{hl(room, _YELLOW)}'")
+        return
+
+    canonical_url = f"/uzer-files/{file_user}/{unique_name}?t={room_meta['file_token']}"
     m = {
         "system": False,
         "name": name,
+        "is_admin": bool(sid_is_admin.get(sid)),
         "msg": None,
         "ts": time.time(),
         "file": {
-            "url": url,
-            "filename": filename,
-            "kind": data.get("kind", "file"),
-            "size": data.get("size"),
+            "url": canonical_url,
+            "filename": file_meta["filename"],
+            "kind": file_meta["kind"],
+            "size": file_meta["size"],
         },
     }
     push_room_message(room, m)
-    emit("message", dict(m, room=room), room=room)
+    payload = dict(m, room=room)
+    emit("message", payload, room=room)
+    forward_to_admin_watchers(room, "message", payload)
 
+    write_room_log(
+        room,
+        sid,
+        f'{name} скинув файл: {file_meta["filename"]} ({file_meta["size"]} B, {file_meta["kind"]}) -> {file_user}/{unique_name}',
+    )
     stamp = time.strftime("%H:%M:%S")
-    log_file(f'│ [{stamp}] [{hl(room, _PURPLE)}] {name} {ip_tag(ip_for(sid), _PURPLE)} sent a file: {filename}')
+    log_file(f'│ [{stamp}] [{hl(room, _PURPLE)}] {name} {ip_tag(ip_for(sid), _PURPLE)} sent a file: {file_meta["filename"]}')
 
 
 def _leave_call(sid, room, notify=True):
@@ -503,17 +808,20 @@ def _leave_call(sid, room, notify=True):
     if not participants:
         call_participants.pop(room, None)
     if notify:
-        emit("call_user_left", {"room": room, "sid": sid}, room=room)
+        s.emit("call_user_left", {"room": room, "sid": sid}, to=room, namespace="/")
 
 
 @s.on("call_join")
 def on_call_join(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
     sid = request.sid
     name = sid_rooms.get(sid, {}).get(room)
     if not name:
-        return
+        if sid_is_admin.get(sid) and room in rooms_meta:
+            name = _promote_admin_to_room(sid, room, _str_field(data, "name") or "Admin")
+        else:
+            return
 
     existing = call_participants.setdefault(room, {})
     others = [{"sid": psid, "name": pname} for psid, pname in existing.items()]
@@ -528,8 +836,8 @@ def on_call_join(data):
 
 @s.on("call_leave")
 def on_call_leave(data):
-    data = data or {}
-    room = (data.get("room") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    room = _str_field(data, "room")
     sid = request.sid
     name = sid_rooms.get(sid, {}).get(room, sid)
     _leave_call(sid, room, notify=True)
@@ -540,12 +848,13 @@ def on_call_leave(data):
 @s.on("call_signal")
 def on_call_signal(data):
     """Relay WebRTC offer/answer/ICE-candidate messages directly between two peers."""
-    data = data or {}
-    to_sid = data.get("to")
-    room = (data.get("room") or "").strip()
+    data = data if isinstance(data, dict) else {}
+    to_sid = _str_field(data, "to")
+    room = _str_field(data, "room")
     sid = request.sid
     name = sid_rooms.get(sid, {}).get(room)
-    if not name or not to_sid:
+    participants = call_participants.get(room, {})
+    if not name or not to_sid or sid not in participants or to_sid not in participants:
         return
     payload = dict(data)
     payload["from"] = sid
@@ -561,37 +870,72 @@ def on_disconnect():
     for room, name in user_rooms.items():
         leave_room(room)
         _leave_call(sid, room, notify=True)
-        system_msg = {"system": True, "name": None, "msg": f"{name} disconnected", "ts": time.time()}
+        system_msg = {"system": True, "name": None, "msg": f"{name} відключився", "ts": time.time()}
         push_room_message(room, system_msg)
         emit("message", dict(system_msg, room=room), room=room)
+        forward_to_admin_watchers(room, "message", dict(system_msg, room=room))
+        write_room_log(room, sid, f"{name} відключився")
     log_server(f"│ User disconnected ({sid}) {ip_tag(ip, _GREEN)}")
     sid_ips.pop(sid, None)
+    sid_is_admin.pop(sid, None)
+    sid_is_local.pop(sid, None)
+    sid_admin_sid.pop(sid, None)
+    sid_watching_rooms.pop(sid, None)
+    if user_rooms:
+        broadcast_admin_rooms()
+
+
+@app.errorhandler(413)
+def handle_file_too_large(_err):
+    return jsonify({"error": "Файл занадто великий (макс. 1.35 ГБ)."}), 413
 
 
 @app.route('/upload', methods=['POST'])
 def upload_file():
-    username = safe_username(request.form.get('name'))
+    sid = (request.form.get('sid') or '').strip()
     room = (request.form.get('room') or '').strip()
     f = request.files.get('file')
 
     if not f or f.filename == '' or not room:
-        log_warning(f"│ Rejected file upload from '{username}': missing file or room")
+        log_warning(f"│ Rejected file upload: missing file or room")
         return jsonify({"error": "Файл, ім'я та назва групи обов'язкові"}), 400
 
+    session_name = sid_rooms.get(sid, {}).get(room)
+    room_meta = rooms_meta.get(room)
+    if not room_meta:
+        log_warning(f"│ Rejected unauthorized file upload to '{hl(room, _YELLOW)}'")
+        return jsonify({"error": "Ви не в цьому чаті."}), 403
+    if not session_name:
+        if sid_is_admin.get(sid) and is_admin_authenticated():
+            session_name = (request.form.get('name') or '').strip() or "Admin"
+        else:
+            log_warning(f"│ Rejected unauthorized file upload to '{hl(room, _YELLOW)}'")
+            return jsonify({"error": "Ви не в цьому чаті."}), 403
+
+    username = safe_username(session_name)
     user_dir = os.path.join(UZER_FILES_ROOT, username)
     os.makedirs(user_dir, exist_ok=True)
 
-    original_name = secure_filename(f.filename) or "file"
-    unique_name = f"{uuid.uuid4().hex}_{original_name}"
+    raw_name = os.path.basename(f.filename).strip()
+    display_name = "".join(c for c in raw_name if ord(c) >= 32)[:200] or "file"
+    disk_name = secure_filename(f.filename) or "file"
+    unique_name = f"{uuid.uuid4().hex}_{disk_name}"
     save_path = os.path.join(user_dir, unique_name)
     f.save(save_path)
 
     size = os.path.getsize(save_path)
+    kind = file_kind(display_name)
+    uploaded_files[(username, unique_name)] = {
+        "room": room,
+        "filename": display_name,
+        "kind": kind,
+        "size": size,
+    }
 
     return jsonify({
-        "url": f"/uzer-files/{username}/{unique_name}",
-        "filename": original_name,
-        "kind": file_kind(original_name),
+        "url": f"/uzer-files/{username}/{unique_name}?t={room_meta['file_token']}",
+        "filename": display_name,
+        "kind": kind,
         "size": size,
     })
 
@@ -599,6 +943,13 @@ def upload_file():
 @app.route('/uzer-files/<username>/<path:filename>')
 def serve_user_file(username, filename):
     username = safe_username(username)
+    file_meta = uploaded_files.get((username, filename))
+    if not file_meta:
+        return jsonify({"error": "Файл не знайдено."}), 404
+    room_meta = rooms_meta.get(file_meta["room"])
+    token = request.args.get("t", "")
+    if not room_meta or token != room_meta["file_token"]:
+        return jsonify({"error": "Доступ заборонено."}), 403
     user_dir = os.path.join(UZER_FILES_ROOT, username)
     return send_from_directory(user_dir, filename)
 
@@ -610,17 +961,349 @@ def ip():
                      "ssid":ssid})
 
 
+# ---------------------------------------------------------------------------
+# Admin routes (strictly accessible ONLY via https://127.0.0.1:6767)
+# ---------------------------------------------------------------------------
+def _require_local_admin_page():
+    if not is_local_admin_request():
+        log_warning(
+            f"│ Blocked non-local /admin access from {ip_tag(get_client_ip(), _YELLOW)} "
+            f"(remote={request.remote_addr}, host={request.headers.get('Host', '')}, scheme={request.scheme})"
+        )
+        return (
+            "<!DOCTYPE html><html lang='uk'><head><meta charset='UTF-8'><title>403</title></head>"
+            "<body style='background:#0f1115;color:#e7e9ee;font-family:sans-serif;display:flex;"
+            "align-items:center;justify-content:center;height:100vh;margin:0'>"
+            "<div style='background:#171a21;border:1px solid #262b36;padding:24px;border-radius:12px;max-width:420px;text-align:center'>"
+            "<h2 style='margin-top:0;color:#ff6b6b'>403 — Доступ заборонено</h2>"
+            "<p>Вхід до адмін-акаунту дозволений <b>тільки</b> через <code>https://127.0.0.1:6767</code> без проксі та тунелів.</p>"
+            "</div></body></html>",
+            403,
+        )
+    return None
+
+
+def _require_local_admin_api(require_auth=True):
+    if not is_local_admin_request():
+        log_warning(
+            f"│ Blocked non-local admin API access from {ip_tag(get_client_ip(), _YELLOW)} "
+            f"(remote={request.remote_addr}, host={request.headers.get('Host', '')}, scheme={request.scheme})"
+        )
+        return jsonify({"error": "Доступ дозволено лише через https://127.0.0.1:6767"}), 403
+    if require_auth and not is_admin_authenticated():
+        return jsonify({"error": "Потрібна авторизація адміністратора."}), 401
+    return None
+
+
+@app.route('/admin', methods=['GET'])
+def admin_page():
+    denied = _require_local_admin_page()
+    if denied:
+        return denied
+    return render_template(
+        'admin.html',
+        is_admin=is_admin_authenticated(),
+        admin_username=ADMIN_USERNAME,
+    )
+
+
+@app.route('/api/admin/status', methods=['GET'])
+def admin_status():
+    denied = _require_local_admin_api(require_auth=False)
+    if denied:
+        return denied
+    authed = is_admin_authenticated()
+    return jsonify({
+        "local": True,
+        "authenticated": authed,
+        "username": ADMIN_USERNAME if authed else None,
+    })
+
+
+@app.route('/api/admin/login', methods=['POST'])
+def admin_login():
+    denied = _require_local_admin_api(require_auth=False)
+    if denied:
+        return denied
+
+    now = time.time()
+    with _ADMIN_LOGIN_LOCK:
+        _ADMIN_LOGIN_FAILURES[:] = [t for t in _ADMIN_LOGIN_FAILURES if now - t < 60]
+        if len(_ADMIN_LOGIN_FAILURES) >= 5:
+            return jsonify({"error": "Забагато невдалих спроб. Зачекайте 1 хвилину."}), 429
+
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+
+    valid_user = hmac.compare_digest(username, ADMIN_USERNAME)
+    valid_pass = check_password_hash(ADMIN_PASSWORD_HASH, password) if password else False
+    if not (valid_user and valid_pass):
+        with _ADMIN_LOGIN_LOCK:
+            _ADMIN_LOGIN_FAILURES.append(now)
+        log_warning(f"│ Failed admin login attempt from {ip_tag(request.remote_addr, _YELLOW)} (user='{username}')")
+        return jsonify({"error": "Невірний логін або пароль."}), 401
+
+    with _ADMIN_LOGIN_LOCK:
+        _ADMIN_LOGIN_FAILURES.clear()
+
+    session.clear()
+    session["is_admin"] = True
+    session["admin_nonce"] = ADMIN_BOOT_NONCE
+    session["admin_sid"] = secrets.token_hex(16)
+    session["admin_user"] = ADMIN_USERNAME
+    log_server(f"│ Admin '{ADMIN_USERNAME}' logged in via https://127.0.0.1:6767")
+    return jsonify({"ok": True, "username": ADMIN_USERNAME})
+
+
+@app.route('/api/admin/logout', methods=['POST'])
+def admin_logout():
+    denied = _require_local_admin_api(require_auth=False)
+    if denied:
+        return denied
+    admin_sid = session.get("admin_sid")
+    if admin_sid:
+        for sid, mapped in list(sid_admin_sid.items()):
+            if mapped == admin_sid:
+                sid_is_admin[sid] = False
+                sid_admin_sid.pop(sid, None)
+                sid_watching_rooms.pop(sid, None)
+    session.clear()
+    log_server("│ Admin logged out")
+    return jsonify({"ok": True})
+
+
+@app.route('/api/admin/overview', methods=['GET'])
+def admin_overview():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+
+    rooms_list = []
+    for room, meta in rooms_meta.items():
+        participants = []
+        call_map = call_participants.get(room, {})
+        for sid, u_rooms in sid_rooms.items():
+            if room in u_rooms:
+                participants.append({
+                    "sid": sid,
+                    "name": u_rooms[room],
+                    "ip": ip_for(sid),
+                    "is_admin": bool(sid_is_admin.get(sid)),
+                    "in_call": sid in call_map,
+                })
+        rooms_list.append({
+            "room": room,
+            "created_by": meta.get("created_by", ""),
+            "has_password": bool(meta.get("has_password")),
+            "messages_count": len(rooms_data.get(room, [])),
+            "call_count": len(call_map),
+            "participants": participants,
+        })
+
+    clients_list = []
+    for sid, ip_addr in sid_ips.items():
+        u_rooms = sid_rooms.get(sid, {})
+        clients_list.append({
+            "sid": sid,
+            "ip": ip_addr,
+            "is_admin": bool(sid_is_admin.get(sid)),
+            "is_local": bool(sid_is_local.get(sid)),
+            "rooms": [{"room": r, "name": n} for r, n in u_rooms.items()],
+        })
+
+    lan_ip, ssid = cityboii()
+    return jsonify({
+        "server": {
+            "uptime": int(time.time() - SERVER_START_TS),
+            "connections": len(sid_ips),
+            "rooms_count": len(rooms_meta),
+            "calls_count": len(call_participants),
+            "ip": lan_ip,
+            "ssid": ssid,
+            "pref_admin_to_all": bool(pref0admintoall),
+            "pref_show_all": bool(pref0showall),
+            "admin_username": ADMIN_USERNAME,
+        },
+        "rooms": rooms_list,
+        "clients": clients_list,
+    })
+
+
+@app.route('/api/admin/kick', methods=['POST'])
+def admin_kick():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    target_sid = str(data.get("sid") or "").strip()
+    room = str(data.get("room") or "").strip()
+    if not target_sid:
+        return jsonify({"error": "Не вказано sid користувача."}), 400
+    if target_sid not in sid_rooms:
+        return jsonify({"error": "Користувач вже відключений."}), 404
+
+    user_rooms = sid_rooms.get(target_sid, {})
+    target_rooms = [room] if room else list(user_rooms.keys())
+    kicked_from = []
+    for r in target_rooms:
+        target_name = user_rooms.pop(r, None)
+        if not target_name:
+            continue
+        try:
+            s.server.leave_room(target_sid, r, namespace="/")
+        except Exception:
+            pass
+        _leave_call(target_sid, r, notify=True)
+        system_msg = {"system": True, "name": None, "msg": f"{target_name} був виключений адміністратором", "ts": time.time()}
+        push_room_message(r, system_msg)
+        s.emit("message", dict(system_msg, room=r), to=r, namespace="/")
+        forward_to_admin_watchers(r, "message", dict(system_msg, room=r))
+        s.emit("kicked", {"room": r, "reason": "Вас виключив адміністратор."}, to=target_sid, namespace="/")
+        write_room_log(r, target_sid, f"{target_name} був виключений адміністратором")
+        log_warning(f"│ Admin kicked '{target_name}' ({target_sid}) {ip_tag(ip_for(target_sid), _YELLOW)} from '{hl(r, _YELLOW)}'")
+        kicked_from.append(r)
+
+    if not kicked_from:
+        return jsonify({"error": "Користувача не знайдено у вказаній кімнаті."}), 404
+    broadcast_admin_rooms()
+    return jsonify({"ok": True, "kicked_from": kicked_from})
+
+
+@app.route('/api/admin/delete_room', methods=['POST'])
+def admin_delete_room():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    room = str(data.get("room") or "").strip()
+    if not room or room not in rooms_meta:
+        return jsonify({"error": "Кімнату не знайдено."}), 404
+
+    s.emit("room_closed", {"room": room, "reason": "Чат закрито адміністратором."}, to=room, namespace="/")
+    for asid, is_adm in list(sid_is_admin.items()):
+        if is_adm and room not in sid_rooms.get(asid, {}):
+            s.emit("room_closed", {"room": room, "reason": "Чат закрито адміністратором."}, to=asid, namespace="/")
+            sid_watching_rooms.get(asid, set()).discard(room)
+    for sid, u_rooms in list(sid_rooms.items()):
+        if room in u_rooms:
+            u_rooms.pop(room, None)
+            try:
+                s.server.leave_room(sid, room, namespace="/")
+            except Exception:
+                pass
+    call_participants.pop(room, None)
+    rooms_meta.pop(room, None)
+    rooms_data.pop(room, None)
+    for k in [k for k, v in uploaded_files.items() if v.get("room") == room]:
+        uploaded_files.pop(k, None)
+
+    log_warning(f"│ Admin deleted room '{hl(room, _YELLOW)}'")
+    broadcast_admin_rooms()
+    return jsonify({"ok": True})
+
+
+@app.route('/api/admin/settings', methods=['POST'])
+def admin_settings():
+    global pref0admintoall, pref0showall
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    if "pref_admin_to_all" in data:
+        pref0admintoall = bool(data["pref_admin_to_all"])
+    if "pref_show_all" in data:
+        pref0showall = bool(data["pref_show_all"])
+    log_server(f"│ Admin updated settings: pref_admin_to_all={pref0admintoall}, pref_show_all={pref0showall}")
+    return jsonify({"ok": True, "pref_admin_to_all": pref0admintoall, "pref_show_all": pref0showall})
+
+
+@app.route('/api/admin/logs', methods=['GET'])
+def admin_list_logs():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    entries = []
+    if os.path.isdir(UZER_FILES_ROOT):
+        for name in sorted(os.listdir(UZER_FILES_ROOT)):
+            dpath = _safe_uzer_path(name)
+            if not dpath or not os.path.isdir(dpath):
+                continue
+            log_file_path = os.path.join(dpath, "chat.txt")
+            has_log = os.path.isfile(log_file_path)
+            log_size = os.path.getsize(log_file_path) if has_log else 0
+            files = []
+            for fname in sorted(os.listdir(dpath)):
+                if fname == "chat.txt":
+                    continue
+                fpath = os.path.join(dpath, fname)
+                if os.path.isfile(fpath):
+                    files.append({"name": fname, "size": os.path.getsize(fpath)})
+            entries.append({
+                "dir": name,
+                "has_log": has_log,
+                "log_size": log_size,
+                "files": files,
+            })
+    return jsonify({"entries": entries})
+
+
+@app.route('/api/admin/logs/view', methods=['GET'])
+def admin_view_log():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    rel_dir = request.args.get("dir", "")
+    fpath = _safe_uzer_path(rel_dir, "chat.txt")
+    if not fpath or not os.path.isfile(fpath):
+        return jsonify({"error": "Лог не знайдено."}), 404
+    with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    tail = "".join(lines[-500:])
+    return jsonify({"dir": rel_dir, "content": tail, "total_lines": len(lines)})
+
+
+@app.route('/api/admin/files/download', methods=['GET'])
+def admin_download_file():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    rel_dir = request.args.get("dir", "")
+    fname = request.args.get("file", "")
+    fpath = _safe_uzer_path(rel_dir, fname)
+    if not fpath or not os.path.isfile(fpath):
+        return jsonify({"error": "Файл не знайдено."}), 404
+    return send_from_directory(os.path.dirname(fpath), os.path.basename(fpath), as_attachment=True)
+
+
+@app.route('/api/admin/files/delete', methods=['POST'])
+def admin_delete_file():
+    denied = _require_local_admin_api(require_auth=True)
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    rel_dir = str(data.get("dir") or "")
+    fname = str(data.get("file") or "")
+    fpath = _safe_uzer_path(rel_dir, fname)
+    if not fpath or not os.path.isfile(fpath):
+        return jsonify({"error": "Файл не знайдено."}), 404
+    os.remove(fpath)
+    uploaded_files.pop((rel_dir, fname), None)
+    log_warning(f"│ Admin deleted file '{rel_dir}/{fname}'")
+    return jsonify({"ok": True})
+
+
 @s.on("shut")
-#yo fix ts before uploadin to github
 def off():
-    name = display_name_for(request.sid)
-    if pref0admintoall:
+    sid = request.sid
+    name = display_name_for(sid)
+    if sid_is_admin.get(sid) or pref0admintoall:
         log_server(f"│ {name} shut down the server.")
-        s.stop()
+        _trigger_shutdown()
     else:
         log_warning(f"│ {name} tried to shut down the server.")
         log_warning(f"│ Permission denied. {name} doesnt have the permission to shut down the server down")
-        log_warning(f"│ Turn on 'Admin to all' to give permission to {name} shut down the server down")
+        emit("admin_error", {"error": "Недостатньо прав для вимкнення сервера."})
 
 
 if __name__=='__main__':
@@ -654,10 +1337,18 @@ if __name__=='__main__':
         ssl_kwargs = {}
         scheme = "http"
 
+    SERVER_SCHEME = scheme
+    app.config["SESSION_COOKIE_SECURE"] = (scheme == "https")
+
     log_server(f"│ Server : running ({'HTTPS, self-signed certificate' if scheme == 'https' else 'HTTP'})")
     log_server(f"│ Local access : {scheme}://127.0.0.1:6767/")
     log_server(f"│ Lan access (other devices/wifi): {scheme}://{sss}:6767/")
     log_server(f"│ Wifi SSID : {ssss}")
+    log_server(" ")
+    log_server(f"│ Admin panel    : https://127.0.0.1:6767/admin")
+    log_server(f"│ Admin login    : {hl(ADMIN_USERNAME, _GREEN)}")
+    log_server(f"│ Admin password : {hl(ADMIN_PASSWORD, _GREEN)}")
+    log_server("│ (Адмін-акаунт доступний ТІЛЬКИ через https://127.0.0.1:6767)")
     log_server(" ")
     if scheme == "https":
         log_server("│ ПЕРШИЙ РАЗ браузер покаже попередження 'З'єднання не приватне' —")
