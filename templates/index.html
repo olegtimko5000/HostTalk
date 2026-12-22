@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>xeuey talk</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=23">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=24">
 </head>
 <body>
 
@@ -185,7 +185,15 @@
 </div>
 {% endif %}
 
+<!-- In-app image lightbox (keeps user inside chat with no exposed file path URL) -->
+<div id="image-lightbox" class="modal-overlay" style="display:none;">
+  <div id="image-lightbox-inner">
+    <button type="button" id="image-lightbox-close" title="Закрити">✕</button>
+    <img id="image-lightbox-img" src="" alt="">
+  </div>
+</div>
+
 <script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
-<script src="{{ url_for('static', filename='app.js') }}?v=22"></script>
+<script src="{{ url_for('static', filename='app.js') }}?v=23"></script>
 </body>
 </html>

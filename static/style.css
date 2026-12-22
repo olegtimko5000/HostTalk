@@ -274,9 +274,54 @@ body.sidebar-collapsed #empty-state {
 }
 
 /* File / image / video messages */
+.msg-file-image {
+  display: inline-block;
+  cursor: zoom-in;
+  border: none;
+  background: transparent;
+  padding: 0;
+}
 .msg-file-image img {
   max-width: 260px; max-height: 260px; border-radius: 12px; display: block;
 }
+#image-lightbox {
+  z-index: 70;
+  padding: 16px;
+}
+#image-lightbox-inner {
+  position: relative;
+  max-width: 94vw;
+  max-height: 90vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: modalCardIn 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#image-lightbox-img {
+  max-width: 92vw;
+  max-height: 88vh;
+  border-radius: 12px;
+  object-fit: contain;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+}
+#image-lightbox-close {
+  position: absolute;
+  top: -12px;
+  right: -12px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #171a21;
+  color: #e7e9ee;
+  border: 1px solid #2c3240;
+  font-size: 1rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+#image-lightbox-close:hover { background: #262b36; }
 .msg-file-video {
   max-width: 300px; max-height: 300px; border-radius: 12px; display: block; background: #000;
 }

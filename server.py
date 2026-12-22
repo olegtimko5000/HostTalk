@@ -4,6 +4,7 @@ from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 import webbrowser
 import socket
+import ssl
 import subprocess
 import threading
 import platform
@@ -327,11 +328,12 @@ sid_rooms = {}        # sid -> { room_name: display_name }  (rooms this connecti
 rooms_meta = {}        # room_name -> {"has_password": bool, "password_hash": str|None, "created_by": str, "file_token": str}
 call_participants = {}  # room_name -> {sid: name}  (who is currently in the voice/video call)
 sid_ips = {}            # sid -> real client ip (resolved once, on connect)
+sid_client_id = {}      # sid -> browser session client_id (ties HTTP requests to active Socket.IO rooms)
 sid_is_admin = {}       # sid -> bool (true only for authenticated https://127.0.0.1:6767 admin)
 sid_is_local = {}       # sid -> bool (true only for direct https://127.0.0.1:6767 handshake)
 sid_admin_sid = {}      # sid -> admin session token id (for instant revocation on logout)
 sid_watching_rooms = {} # sid -> set of room names admin is silently viewing
-uploaded_files = {}     # (safe_username, unique_name) -> {"room": str, "filename": str, "kind": str, "size": int}
+uploaded_files = {}     # file_id -> {"room": str, "user": str, "disk_name": str, "filename": str, "kind": str, "size": int}
 _room_log_lock = threading.Lock()
 
 
@@ -522,8 +524,28 @@ def display_name_for(sid):
     return sid
 
 
+def _ensure_client_id():
+    """Ensure the browser has an HttpOnly-signed client_id in its Flask session."""
+    cid = session.get("client_id")
+    if not cid or not isinstance(cid, str):
+        cid = secrets.token_hex(16)
+        session["client_id"] = cid
+    return cid
+
+
+def _client_in_room(client_id, room):
+    """Return True if any active Socket.IO connection for this browser session is in `room`."""
+    if not client_id or not room:
+        return False
+    for sid, u_rooms in sid_rooms.items():
+        if room in u_rooms and sid_client_id.get(sid) == client_id:
+            return True
+    return False
+
+
 @app.route('/',methods=["GET"])
 def w():
+    _ensure_client_id()
     local_admin = is_local_admin_request()
     return render_template(
         'index.html',
@@ -533,12 +555,23 @@ def w():
     )
 
 
+@app.route('/api/session', methods=["POST"])
+def ensure_session_route():
+    _ensure_client_id()
+    return jsonify({"ok": True})
+
+
 @s.on("connect")
 def on_connect():
     sid = request.sid
     sid_rooms[sid] = {}
     ip = get_client_ip()
     sid_ips[sid] = ip
+    cid = session.get("client_id")
+    if isinstance(cid, str) and cid:
+        sid_client_id[sid] = cid
+    else:
+        emit("refresh_session")
     local_ok = is_local_admin_request()
     admin_ok = is_admin_authenticated() if local_ok else False
     sid_is_local[sid] = local_ok
@@ -758,21 +791,20 @@ def on_file_message(data):
 
     # Only allow files actually uploaded to this room (blocks arbitrary/javascript: URLs)
     path_only = url.split("?", 1)[0]
-    prefix = "/uzer-files/"
+    prefix = "/media/"
     if not path_only.startswith(prefix):
         log_warning(f"│ Rejected file_message with invalid URL from '{name}' in '{hl(room, _YELLOW)}'")
         return
-    rel = path_only[len(prefix):]
-    if "/" not in rel:
+    file_id = path_only[len(prefix):].strip("/")
+    if not file_id or "/" in file_id:
         return
-    file_user, unique_name = rel.split("/", 1)
-    file_meta = uploaded_files.get((file_user, unique_name))
+    file_meta = uploaded_files.get(file_id)
     room_meta = rooms_meta.get(room)
     if not file_meta or not room_meta or file_meta["room"] != room:
         log_warning(f"│ Rejected file_message for unverified file from '{name}' in '{hl(room, _YELLOW)}'")
         return
 
-    canonical_url = f"/uzer-files/{file_user}/{unique_name}?t={room_meta['file_token']}"
+    canonical_url = f"/media/{file_id}"
     m = {
         "system": False,
         "name": name,
@@ -794,7 +826,7 @@ def on_file_message(data):
     write_room_log(
         room,
         sid,
-        f'{name} скинув файл: {file_meta["filename"]} ({file_meta["size"]} B, {file_meta["kind"]}) -> {file_user}/{unique_name}',
+        f'{name} скинув файл: {file_meta["filename"]} ({file_meta["size"]} B, {file_meta["kind"]}) -> {file_meta["user"]}/{file_meta["disk_name"]}',
     )
     stamp = time.strftime("%H:%M:%S")
     log_file(f'│ [{stamp}] [{hl(room, _PURPLE)}] {name} {ip_tag(ip_for(sid), _PURPLE)} sent a file: {file_meta["filename"]}')
@@ -877,6 +909,7 @@ def on_disconnect():
         write_room_log(room, sid, f"{name} відключився")
     log_server(f"│ User disconnected ({sid}) {ip_tag(ip, _GREEN)}")
     sid_ips.pop(sid, None)
+    sid_client_id.pop(sid, None)
     sid_is_admin.pop(sid, None)
     sid_is_local.pop(sid, None)
     sid_admin_sid.pop(sid, None)
@@ -912,6 +945,13 @@ def upload_file():
             log_warning(f"│ Rejected unauthorized file upload to '{hl(room, _YELLOW)}'")
             return jsonify({"error": "Ви не в цьому чаті."}), 403
 
+    # Verify the HTTP upload comes from the same browser session as `sid`
+    req_cid = session.get("client_id")
+    sock_cid = sid_client_id.get(sid)
+    if sock_cid and req_cid != sock_cid:
+        log_warning(f"│ Rejected file upload with mismatched session for '{hl(room, _YELLOW)}'")
+        return jsonify({"error": "Помилка сесії. Оновіть сторінку."}), 403
+
     username = safe_username(session_name)
     user_dir = os.path.join(UZER_FILES_ROOT, username)
     os.makedirs(user_dir, exist_ok=True)
@@ -925,33 +965,52 @@ def upload_file():
 
     size = os.path.getsize(save_path)
     kind = file_kind(display_name)
-    uploaded_files[(username, unique_name)] = {
+    file_id = secrets.token_urlsafe(16)
+    uploaded_files[file_id] = {
         "room": room,
+        "user": username,
+        "disk_name": unique_name,
         "filename": display_name,
         "kind": kind,
         "size": size,
     }
 
     return jsonify({
-        "url": f"/uzer-files/{username}/{unique_name}?t={room_meta['file_token']}",
+        "url": f"/media/{file_id}",
         "filename": display_name,
         "kind": kind,
         "size": size,
     })
 
 
-@app.route('/uzer-files/<username>/<path:filename>')
-def serve_user_file(username, filename):
-    username = safe_username(username)
-    file_meta = uploaded_files.get((username, filename))
+@app.route('/media/<file_id>')
+def serve_media(file_id):
+    file_meta = uploaded_files.get(file_id)
     if not file_meta:
         return jsonify({"error": "Файл не знайдено."}), 404
-    room_meta = rooms_meta.get(file_meta["room"])
-    token = request.args.get("t", "")
-    if not room_meta or token != room_meta["file_token"]:
+    room = file_meta["room"]
+    if room not in rooms_meta:
         return jsonify({"error": "Доступ заборонено."}), 403
-    user_dir = os.path.join(UZER_FILES_ROOT, username)
-    return send_from_directory(user_dir, filename)
+
+    client_id = session.get("client_id")
+    if not (_client_in_room(client_id, room) or is_admin_authenticated()):
+        log_warning(
+            f"│ Blocked direct media access to '{file_id}' (room='{hl(room, _YELLOW)}') "
+            f"from {ip_tag(get_client_ip(), _YELLOW)}"
+        )
+        return jsonify({"error": "Доступ заборонено: ви не в цьому чаті."}), 403
+
+    fpath = _safe_uzer_path(file_meta["user"], file_meta["disk_name"])
+    if not fpath or not os.path.isfile(fpath):
+        return jsonify({"error": "Файл не знайдено."}), 404
+
+    resp = send_from_directory(
+        os.path.dirname(fpath),
+        os.path.basename(fpath),
+        download_name=file_meta["filename"],
+    )
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @app.route('/api/ip')
@@ -1288,7 +1347,8 @@ def admin_delete_file():
     if not fpath or not os.path.isfile(fpath):
         return jsonify({"error": "Файл не знайдено."}), 404
     os.remove(fpath)
-    uploaded_files.pop((rel_dir, fname), None)
+    for fid in [k for k, v in uploaded_files.items() if v.get("user") == rel_dir and v.get("disk_name") == fname]:
+        uploaded_files.pop(fid, None)
     log_warning(f"│ Admin deleted file '{rel_dir}/{fname}'")
     return jsonify({"ok": True})
 
@@ -1304,6 +1364,64 @@ def off():
         log_warning(f"│ {name} tried to shut down the server.")
         log_warning(f"│ Permission denied. {name} doesnt have the permission to shut down the server down")
         emit("admin_error", {"error": "Недостатньо прав для вимкнення сервера."})
+
+
+def install_quiet_ssl_handler():
+    """Suppress harmless client TLS-rejection tracebacks in eventlet (e.g. self-signed cert alerts)."""
+    try:
+        import eventlet.wsgi
+    except Exception:
+        return
+    orig_process = eventlet.wsgi.Server.process_request
+    benign_reasons = (
+        "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+        "SSLV3_ALERT_BAD_CERTIFICATE",
+        "TLSV1_ALERT_UNKNOWN_CA",
+        "UNEXPECTED_EOF_WHILE_READING",
+        "HTTP_REQUEST",
+        "WRONG_VERSION_NUMBER",
+        "EOF_OCCURRED_IN_VIOLATION_OF_PROTOCOL",
+    )
+
+    def _quiet_process_request(self, conn_state):
+        try:
+            return orig_process(self, conn_state)
+        except ssl.SSLError as e:
+            msg = str(e)
+            reason = getattr(e, "reason", "") or ""
+            if any(b in msg or b in reason for b in benign_reasons) or isinstance(e, ssl.SSLEOFError):
+                try:
+                    conn_state[1].close()
+                except Exception:
+                    pass
+                return
+            raise
+        except (ConnectionResetError, BrokenPipeError):
+            try:
+                conn_state[1].close()
+            except Exception:
+                pass
+            return
+
+    eventlet.wsgi.Server.process_request = _quiet_process_request
+
+
+def open_browser_quietly(url):
+    """Open URL in browser without printing GUI/exo-open errors on headless Linux."""
+    try:
+        if platform.system() == "Linux":
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                return
+            subprocess.Popen(
+                [sys.executable, "-c", "import webbrowser, sys; webbrowser.open_new_tab(sys.argv[1])", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        else:
+            webbrowser.open_new_tab(url)
+    except Exception:
+        pass
 
 
 if __name__=='__main__':
@@ -1355,10 +1473,8 @@ if __name__=='__main__':
         log_server("│ це нормально (самопідписаний сертифікат). Тисни 'Додатково' -> 'Перейти на сайт'.")
         log_server(" ")
     log_server(f"│ Opening : {scheme}://{sss}:6767/")
-    try:
-        webbrowser.open_new_tab(f'{scheme}://{sss}:6767/')
-    except Exception:
-        pass
+    open_browser_quietly(f'{scheme}://{sss}:6767/')
     print('')
 
+    install_quiet_ssl_handler()
     s.run(app,host="0.0.0.0",port=6767,debug=False,**ssl_kwargs)

@@ -397,17 +397,40 @@
     const size = formatSize(file.size);
 
     if (file.kind === 'image') {
-      return `<a href="${url}" target="_blank" class="msg-file-image"><img src="${url}" alt="${name}"></a>`;
+      return `<button type="button" class="msg-file-image" data-lightbox-src="${url}" data-lightbox-alt="${name}"><img src="${url}" alt="${name}"></button>`;
     }
     if (file.kind === 'video') {
       return `<video class="msg-file-video" src="${url}" controls></video>`;
     }
     return `
-      <a href="${url}" target="_blank" download class="msg-bubble msg-file-generic">
+      <a href="${url}" download="${name}" class="msg-bubble msg-file-generic">
         <span class="file-icon">📄</span>
         <span class="file-info"><span class="file-name">${name}</span><span class="file-size">${size}</span></span>
       </a>
     `;
+  }
+
+  const imageLightbox = document.getElementById('image-lightbox');
+  const imageLightboxImg = document.getElementById('image-lightbox-img');
+  const imageLightboxClose = document.getElementById('image-lightbox-close');
+
+  function closeLightbox() {
+    if (!imageLightbox) return;
+    imageLightbox.style.display = 'none';
+    if (imageLightboxImg) imageLightboxImg.src = '';
+  }
+
+  if (imageLightbox) {
+    messagesEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.msg-file-image[data-lightbox-src]');
+      if (!btn) return;
+      imageLightboxImg.src = btn.getAttribute('data-lightbox-src') || '';
+      imageLightboxImg.alt = btn.getAttribute('data-lightbox-alt') || '';
+      imageLightbox.style.display = 'flex';
+    });
+    if (imageLightboxClose) imageLightboxClose.addEventListener('click', closeLightbox);
+    imageLightbox.addEventListener('click', (e) => { if (e.target === imageLightbox) closeLightbox(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLightbox(); });
   }
 
   function escapeHtml(str) {
@@ -613,6 +636,17 @@
 
   socket.on('room_closed', (data) => {
     removeRoomLocally(data && data.room, (data && data.reason) || 'Чат закрито адміністратором.');
+  });
+
+  let sessionRefreshAttempted = false;
+  socket.on('refresh_session', async () => {
+    if (sessionRefreshAttempted) return;
+    sessionRefreshAttempted = true;
+    try {
+      await fetch('/api/session', { method: 'POST', credentials: 'same-origin' });
+      socket.disconnect();
+      socket.connect();
+    } catch (_) {}
   });
 
   socket.on('admin_error', (data) => {
